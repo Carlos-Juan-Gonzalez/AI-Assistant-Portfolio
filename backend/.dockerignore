@@ -1,0 +1,15 @@
+# Local environment and secrets (secrets/ is mounted at runtime, never baked in)
+.env
+.venv/
+.git/
+
+# Caches and tooling output
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Tests are not needed in the runtime image
+app/test/

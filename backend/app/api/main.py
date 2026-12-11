@@ -1,0 +1,59 @@
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI
+from sqlalchemy import text
+
+from app.api.deps import SessionDep
+from app.api.errors import register_exception_handlers
+from app.api.v1.router import api_router
+from app.core.config import settings
+from app.core.logging import setup_logging
+from app.db.session import create_engine_and_session_factory
+from app.integrations.gmail.auth import GmailTokenManager
+from app.integrations.gmail.client import GmailClient
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_logging()
+
+    engine, session_factory = create_engine_and_session_factory(settings.database_url)
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+
+    # Shared HTTP client; the token is loaded on the first Gmail call,
+    # so the app starts even if secrets/token.json does not exist yet.
+    http = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+    tokens = GmailTokenManager(
+        credentials_file=settings.gmail_credentials_file,
+        token_file=settings.gmail_token_file,
+        http=http,
+    )
+    app.state.gmail_client = GmailClient(http=http, tokens=tokens)
+
+    yield
+
+    await http.aclose()
+    await engine.dispose()
+
+
+app = FastAPI(
+    title=settings.app_name,
+    debug=settings.debug,
+    lifespan=lifespan,
+)
+
+register_exception_handlers(app)
+app.include_router(api_router, prefix="/api/v1")
+
+
+@app.get("/health", tags=["health"])
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/health/db", tags=["health"])
+async def health_db(session: SessionDep) -> dict[str, str]:
+    await session.execute(text("SELECT 1"))
+    return {"status": "ok"}

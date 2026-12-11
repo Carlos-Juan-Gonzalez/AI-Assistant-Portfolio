@@ -1,0 +1,53 @@
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: personal-ai-api
+    env_file:
+      - .env
+    environment:
+      GMAIL_CREDENTIALS_FILE: /app/secrets/credentials.json
+      GMAIL_TOKEN_FILE: /app/secrets/token.json
+    volumes:
+      # Mount the directory (not the file) so the refresh can rewrite token.json.
+      - ../secrets:/app/secrets
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - personal-ai-network
+    restart: unless-stopped
+
+  db:
+    image: postgres:17-alpine
+    container_name: personal-ai-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - personal-ai-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    name: personal-ai-postgres-data
+
+networks:
+  personal-ai-network:
+    name: personal-ai-network
+    driver: bridge
