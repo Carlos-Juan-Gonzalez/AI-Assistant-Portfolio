@@ -26,6 +26,7 @@ a REST API to list, categorise, archive and trash emails.
 │   │   ├── core/           # settings, logging, base domain exceptions
 │   │   ├── db/             # declarative base, async engine/session factory, generic repository
 │   │   ├── integrations/
+│   │   │   ├── claude_agent/ # Claude Agent SDK connection, per-user sessions
 │   │   │   └── gmail/      # OAuth token manager, async Gmail client, authorize script
 │   │   ├── modules/
 │   │   │   ├── emails/     # models, schemas, repository, service, router
@@ -37,6 +38,7 @@ a REST API to list, categorise, archive and trash emails.
 │   ├── Dockerfile
 │   └── pyproject.toml
 ├── frontend/               # work in progress
+├── data/                   # Claude agent config, per-user workspaces and sessions (git-ignored)
 └── secrets/                # Google OAuth files (git-ignored)
 ```
 
@@ -82,7 +84,34 @@ trash; no permanent deletion). The access token is refreshed automatically.
 > 7 days. Run the authorize script again, or publish the app, if you get
 > `GmailNotAuthorized`.
 
-### 3. Run with Docker
+### 3. Set up Claude (Agent SDK)
+
+The assistant talks to Claude through the
+[Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk). Set **one** of
+these in `backend/.env`:
+
+| Variable | Use it with | Billing |
+| --- | --- | --- |
+| `CLAUDE_CODE_OAUTH_TOKEN` | A Claude Pro/Max subscription. Generate it with `claude setup-token`. | Included in the subscription (subject to its usage limits) |
+| `ANTHROPIC_API_KEY` | A Claude Console account. Create a key at <https://platform.claude.com>. | Pay per token on the API |
+
+If both are set, `CLAUDE_CODE_OAUTH_TOKEN` is used, so the API key is never
+billed by accident. Optional: `CLAUDE_AGENT_MODEL` (model override) and
+`CLAUDE_AGENT_DATA_DIR` (default `../data/claude_agent`).
+
+Check the connection (sends one short prompt):
+
+```bash
+cd backend
+uv run python -m app.integrations.claude_agent.check
+```
+
+Each user gets their own workspace under `data/claude_agent/users/<user_id>/`,
+and sessions are stored per workspace: a session can only be resumed, read or
+deleted by the user that created it. In Docker, `data/` lives in the
+`personal-ai-claude-agent-data` volume.
+
+### 4. Run with Docker
 
 ```bash
 cd backend

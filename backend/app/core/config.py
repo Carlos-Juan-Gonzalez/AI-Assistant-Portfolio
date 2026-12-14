@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,16 @@ class Settings(BaseSettings):
     # Paths relative to the directory the app is started from (backend/).
     gmail_credentials_file: Path = Path("../secrets/credentials.json")
     gmail_token_file: Path = Path("../secrets/token.json")
+
+    # Claude Agent SDK auth: set one. If both are set, the subscription token wins.
+    # Token from `claude setup-token` (Pro/Max subscription).
+    claude_code_oauth_token: SecretStr | None = None
+    # Claude Console API key (pay-as-you-go API billing).
+    anthropic_api_key: SecretStr | None = None
+    # Agent config + per-user workspaces and session transcripts.
+    claude_agent_data_dir: Path = Path("../data/claude_agent")
+    # None = Claude Code's default model for the subscription.
+    claude_agent_model: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

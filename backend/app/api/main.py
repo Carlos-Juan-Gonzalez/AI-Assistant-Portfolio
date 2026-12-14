@@ -10,6 +10,7 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.db.session import create_engine_and_session_factory
+from app.integrations.claude_agent.client import ClaudeAgentClient
 from app.integrations.gmail.auth import GmailTokenManager
 from app.integrations.gmail.client import GmailClient
 
@@ -31,6 +32,15 @@ async def lifespan(app: FastAPI):
         http=http,
     )
     app.state.gmail_client = GmailClient(http=http, tokens=tokens)
+
+    # Starts no subprocess: each user conversation opens its own via connect().
+    token, api_key = settings.claude_code_oauth_token, settings.anthropic_api_key
+    app.state.claude_agent = ClaudeAgentClient(
+        oauth_token=token.get_secret_value() if token else None,
+        api_key=api_key.get_secret_value() if api_key else None,
+        data_dir=settings.claude_agent_data_dir,
+        model=settings.claude_agent_model,
+    )
 
     yield
 
