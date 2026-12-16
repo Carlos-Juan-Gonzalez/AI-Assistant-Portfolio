@@ -1,13 +1,18 @@
 """Async client for the Gmail REST API (users.me)."""
 
-import asyncio
-import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+from tenacity import (
+    AsyncRetrying,
+    RetryCallState,
+    retry_if_exception,
+    stop_after_attempt,
+)
 
+from app.core.logging import get_logger
 from app.integrations.gmail.auth import GmailTokenManager
 from app.integrations.gmail.exceptions import (
     GmailApiError,
@@ -15,10 +20,13 @@ from app.integrations.gmail.exceptions import (
     GmailUnavailable,
 )
 
-logger = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 GMAIL_API_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# Failures after which a request was certainly NOT processed by Gmail: the only
+# ones retried for non-idempotent calls (a retried 5xx could apply them twice).
+SAFE_RETRY_STATUS = {429}
 
 MessageFormat = Literal["full", "metadata", "minimal", "raw"]
 
@@ -150,6 +158,16 @@ class GmailClient:
         data = await self._request("GET", "/labels")
         return data.get("labels", [])
 
+    async def create_label(self, name: str) -> dict[str, Any]:
+        """Create a user label ("Parent/Child" nests it). Returns the label with its id."""
+        body = {
+            "name": name,
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show",
+        }
+        # Not idempotent: a duplicate name is rejected with 409 (see GmailLabels).
+        return await self._request("POST", "/labels", json=body, idempotent=False)
+
     async def get_profile(self) -> dict[str, Any]:
         return await self._request("GET", "/profile")
 
@@ -163,60 +181,106 @@ class GmailClient:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         resource_id: str | None = None,
+        idempotent: bool = True,
     ) -> dict[str, Any]:
+        """One API call with retries (tenacity) for transient failures.
+
+        Retried: network errors and 429/5xx, with exponential backoff that
+        honours Retry-After. Non-idempotent calls only retry connection
+        failures and 429. A 401 refreshes the token once (not a retry).
+        """
         url = f"{self._base_url}{path}"
         token = await self._tokens.get_access_token()
         refreshed_after_401 = False
-        attempt = 0
 
-        while True:
-            try:
-                response = await self._http.request(
-                    method,
-                    url,
-                    params=params,
-                    json=json,
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-            except httpx.TransportError as exc:
-                if attempt >= self._max_retries:
-                    raise GmailUnavailable(f"Gmail is not responding: {exc}") from exc
-                await self._sleep_before_retry(attempt, None)
-                attempt += 1
-                continue
-
+        async def send() -> httpx.Response:
+            nonlocal token, refreshed_after_401
+            response = await self._http.request(
+                method,
+                url,
+                params=params,
+                json=json,
+                headers={"Authorization": f"Bearer {token}"},
+            )
             if response.status_code == 401 and not refreshed_after_401:
                 # Token revoked or expired earlier than expected: refresh once.
                 token = await self._tokens.get_access_token(stale_token=token)
                 refreshed_after_401 = True
-                continue
-
-            if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                await self._sleep_before_retry(attempt, response)
-                attempt += 1
-                continue
-
-            if response.status_code == 404 and resource_id is not None:
-                raise GmailMessageNotFound(resource_id)
+                return await send()
             if response.status_code in RETRYABLE_STATUS:
-                raise GmailUnavailable(
-                    f"Gmail still returned {response.status_code} after "
-                    f"{self._max_retries} retries"
-                )
-            if response.is_error:
-                raise GmailApiError(response.status_code, _error_message(response))
+                raise _RetryableStatus(response)
+            return response
 
-            return response.json() if response.content else {}
+        retrying = AsyncRetrying(
+            stop=stop_after_attempt(self._max_retries + 1),
+            wait=self._wait,
+            retry=retry_if_exception(
+                _is_retryable if idempotent else _is_safe_to_retry
+            ),
+            before_sleep=_log_retry(method, path),
+            reraise=True,
+        )
+        try:
+            response: httpx.Response = await retrying(send)
+        except httpx.TransportError as exc:
+            raise GmailUnavailable(f"Gmail is not responding: {exc}") from exc
+        except _RetryableStatus as exc:
+            attempts = retrying.statistics.get("attempt_number", 1)
+            raise GmailUnavailable(
+                f"Gmail still returned {exc.response.status_code} "
+                f"after {attempts} attempt(s)"
+            ) from None
 
-    async def _sleep_before_retry(self, attempt: int, response: httpx.Response | None) -> None:
-        delay = self._backoff_seconds * 2**attempt
-        if response is not None and (retry_after := response.headers.get("Retry-After")):
+        if response.status_code == 404 and resource_id is not None:
+            raise GmailMessageNotFound(resource_id)
+        if response.is_error:
+            raise GmailApiError(response.status_code, _error_message(response))
+        return response.json() if response.content else {}
+
+    def _wait(self, retry_state: RetryCallState) -> float:
+        """Exponential backoff (backoff_seconds * 2^n), or Retry-After if longer."""
+        delay: float = self._backoff_seconds * 2 ** (retry_state.attempt_number - 1)
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        if isinstance(exc, _RetryableStatus):
+            retry_after = exc.response.headers.get("Retry-After")
             try:
-                delay = max(delay, float(retry_after))
+                delay = max(delay, float(retry_after)) if retry_after else delay
             except ValueError:
                 pass
-        logger.warning("Retrying Gmail request in %.1fs (attempt %d)", delay, attempt + 1)
-        await asyncio.sleep(delay)
+        return delay
+
+
+class _RetryableStatus(Exception):
+    """Internal: a 429/5xx response, raised so tenacity can retry it."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        super().__init__(f"HTTP {response.status_code}")
+        self.response = response
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    return isinstance(exc, httpx.TransportError | _RetryableStatus)
+
+
+def _is_safe_to_retry(exc: BaseException) -> bool:
+    if isinstance(exc, _RetryableStatus):
+        return exc.response.status_code in SAFE_RETRY_STATUS
+    return isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
+
+
+def _log_retry(method: str, path: str) -> Callable[[RetryCallState], None]:
+    def before_sleep(retry_state: RetryCallState) -> None:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        log.warning(
+            "gmail.request.retrying",
+            method=method,
+            path=path,
+            attempt=retry_state.attempt_number,
+            wait_s=round(retry_state.upcoming_sleep, 2),
+            reason=str(exc),
+        )
+
+    return before_sleep
 
 
 def _error_message(response: httpx.Response) -> str:

@@ -11,11 +11,15 @@ services:
       GMAIL_CREDENTIALS_FILE: /app/secrets/credentials.json
       GMAIL_TOKEN_FILE: /app/secrets/token.json
       CLAUDE_AGENT_DATA_DIR: /app/data/claude_agent
+      LOG_FORMAT: json
+      LOG_DIR: /app/logs
     volumes:
       # Mount the directory (not the file) so the refresh can rewrite token.json.
       - ../secrets:/app/secrets
       # Per-user agent workspaces and session transcripts.
       - claude_agent_data:/app/data/claude_agent
+      # Agent activity log (agents.jsonl), readable from the host in ../logs.
+      - ../logs:/app/logs
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:

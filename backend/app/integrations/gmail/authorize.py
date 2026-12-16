@@ -13,7 +13,10 @@ from datetime import UTC
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from app.core.config import settings
+from app.core.logging import get_logger, setup_logging
 from app.integrations.gmail.auth import GMAIL_SCOPES, OAuthToken
+
+log = get_logger(__name__)
 
 
 def main() -> None:
@@ -34,8 +37,11 @@ def main() -> None:
         scopes=list(credentials.scopes or GMAIL_SCOPES),
     ).save(settings.gmail_token_file)
 
-    print(f"Token saved to {settings.gmail_token_file.resolve()}")
+    log.info(
+        "gmail.authorize.token_saved", path=str(settings.gmail_token_file.resolve())
+    )
 
 
 if __name__ == "__main__":
+    setup_logging(log_dir=None)
     main()

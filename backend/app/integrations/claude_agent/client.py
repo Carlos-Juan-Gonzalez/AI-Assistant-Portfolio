@@ -12,10 +12,9 @@ of sessions, and a session id is only resumed after checking it lives in the
 caller's workspace.
 """
 
-import logging
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -33,6 +32,7 @@ from claude_agent_sdk import (
     list_sessions,
 )
 
+from app.core.logging import get_logger
 from app.integrations.claude_agent.exceptions import (
     AgentSessionNotFound,
     ClaudeAgentNotConfigured,
@@ -40,7 +40,7 @@ from app.integrations.claude_agent.exceptions import (
     InvalidUserId,
 )
 
-logger = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 # Letters, digits, "-" and "_": covers UUIDs and integer ids, rules out path traversal.
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -131,7 +131,7 @@ class ClaudeAgentClient:
         *,
         session_id: str | None = None,
         **overrides: Any,
-    ) -> AsyncIterator[ClaudeSDKClient]:
+    ) -> AsyncGenerator[ClaudeSDKClient]:
         """Open a connected ClaudeSDKClient for a user; new session if ``session_id`` is None."""
         options = self.options_for(user_id, session_id=session_id, **overrides)
         client = ClaudeSDKClient(options=options)
@@ -139,10 +139,18 @@ class ClaudeAgentClient:
             await client.connect()
         except ClaudeSDKError as exc:
             raise ClaudeAgentUnavailable(f"Could not start Claude Code: {exc}") from exc
+        log.debug(
+            "claude.session.connected",
+            user_id=user_id,
+            resumed_session_id=session_id,
+            model=options.model,
+            tools=options.allowed_tools,
+        )
         try:
             yield client
         finally:
             await client.disconnect()
+            log.debug("claude.session.disconnected", user_id=user_id)
 
     # --------------------------------------------------------------- sessions
 
