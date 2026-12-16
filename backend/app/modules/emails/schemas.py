@@ -35,6 +35,19 @@ class EmailBase(BaseModel):
     message_id: str | None = None
 
 
+def _leaf_parts(part: dict[str, Any]) -> list[dict[str, Any]]:
+    """Leaves of the MIME tree, depth first, in message order.
+
+    Gmail nests parts (multipart/mixed > multipart/alternative > text/plain...);
+    only the leaves carry content. A single-part message is its own leaf
+    (the body is in payload.body.data and there are no `parts`).
+    """
+    children = part.get("parts") or []
+    if not children:
+        return [part]
+    return [leaf for child in children for leaf in _leaf_parts(child)]
+
+
 class EmailCreate(EmailBase):
     parts: list[EmailPartCreate] = []
 
@@ -63,11 +76,13 @@ class EmailCreate(EmailBase):
             message_id=headers.get("message-id"),
             parts=[
                 EmailPartCreate(
-                    mime_type=part["mimeType"],
+                    mime_type=part.get("mimeType", ""),
                     data=part.get("body", {}).get("data"),
                 )
-                for part in payload.get("parts", [])
-            ],
+                for part in _leaf_parts(payload)
+            ]
+            if payload
+            else [],
         )
 
 

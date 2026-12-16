@@ -1,6 +1,6 @@
-
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     app_env: str = "development"
     debug: bool = False
     log_level: str = "INFO"
+    # console: readable, coloured (development). json: one JSON object per line.
+    log_format: Literal["console", "json"] = "console"
+    # Agent activity is also written to <log_dir>/agents.jsonl (rotating).
+    # None disables the file; stdout always gets every log.
+    log_dir: Path | None = Path("../logs")
+    log_file_max_bytes: int = 10 * 1024 * 1024
+    log_file_backup_count: int = 5
 
     api_host: str = "0.0.0.0"
     api_port: int = 8000
@@ -32,6 +39,18 @@ class Settings(BaseSettings):
     claude_agent_data_dir: Path = Path("../data/claude_agent")
     # None = Claude Code's default model for the subscription.
     claude_agent_model: str | None = None
+
+    # Email triage (keyword rules first, then the classification agent).
+    # Below this confidence the agent's decision is not applied: the email
+    # only gets the review label.
+    email_triage_min_confidence: float = 0.7
+    # "Trash" pending user approval. Gmail reserves the name "Trash" for its
+    # system label, so a nested user label is used instead.
+    email_triage_trash_label: str = "Assistant/Trash"
+    email_triage_review_label: str = "Assistant/Review"
+    # Each agent classification is a Claude Code subprocess: keep it low.
+    email_triage_concurrency: int = 3
+    email_triage_max_turns: int = 8
 
     model_config = SettingsConfigDict(
         env_file=".env",

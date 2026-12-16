@@ -4,16 +4,21 @@ Backend for a personal assistant that reads and organises your Gmail inbox.
 It pulls messages through the Gmail API, stores them in PostgreSQL and exposes
 a REST API to list, categorise, archive and trash emails.
 
-> **Status:** work in progress. The emails module and the Gmail integration are
-> functional and tested; `auth`, the background `worker` and the `frontend` are
-> placeholders (see the README in each folder).
+> **Status:** work in progress. The emails module, the Gmail integration, the
+> Claude Agent SDK connection and the email triage pipeline (keyword rules +
+> classification agent) are implemented and tested. The triage pipeline is not
+> wired to a route or worker yet; `auth`, the background `worker` and the
+> `frontend` are placeholders (see the README in each folder).
 
 ## Tech stack
 
 - **Python 3.11+**, **FastAPI**, **Pydantic v2**
 - **SQLAlchemy 2 (async)** + **asyncpg**, **Alembic** migrations
 - **PostgreSQL 17** (Docker Compose)
-- **httpx** for the async Gmail client (OAuth 2.0 with automatic token refresh)
+- **httpx** for the async Gmail client (OAuth 2.0 with automatic token refresh),
+  **tenacity** for retries of transient API failures
+- **Claude Agent SDK** for the AI agents (in-process MCP tools, structured output)
+- **structlog** for structured logging
 - **pytest** + **pytest-asyncio**, **ruff**, **mypy**, managed with **uv**
 
 ## Project structure
@@ -22,31 +27,50 @@ a REST API to list, categorise, archive and trash emails.
 .
 ├── backend/
 │   ├── app/
-│   │   ├── api/            # FastAPI app (main.py), shared deps, error handlers, /api/v1 router
-│   │   ├── core/           # settings, logging, base domain exceptions
-│   │   ├── db/             # declarative base, async engine/session factory, generic repository
+│   │   ├── api/                  # FastAPI app + lifespan (main.py), shared deps, error handlers, /api/v1 router
+│   │   ├── core/                 # settings, structured logging (structlog), base domain exceptions
+│   │   ├── db/                   # declarative base, async engine/session factory, generic repository
 │   │   ├── integrations/
-│   │   │   ├── claude_agent/ # Claude Agent SDK connection, per-user sessions
-│   │   │   └── gmail/      # OAuth token manager, async Gmail client, authorize script
+│   │   │   ├── claude_agent/     # Claude Agent SDK connection, per-user sessions, agent run tracing
+│   │   │   └── gmail/            # OAuth token manager, async Gmail client (retries), authorize script
 │   │   ├── modules/
-│   │   │   ├── emails/     # models, schemas, repository, service, router
-│   │   │   └── auth/       # work in progress
-│   │   ├── worker/         # work in progress
-│   │   ├── alembic/        # migrations
-│   │   └── test/           # unit and integration tests
+│   │   │   ├── emails/           # models, schemas, repository, service, router
+│   │   │   ├── email_processing/ # plain text, keyword rules/classifier, triage agent, tools, Gmail actions
+│   │   │   └── auth/             # work in progress
+│   │   ├── worker/               # work in progress
+│   │   ├── alembic/              # migrations
+│   │   └── test/
+│   │       ├── unit/             # no infrastructure: fakes for Gmail and the agent
+│   │       └── integration/      # real PostgreSQL (separate _test database)
+│   ├── .env.example
 │   ├── docker-compose.yml
 │   ├── Dockerfile
 │   └── pyproject.toml
-├── frontend/               # work in progress
-├── data/                   # Claude agent config, per-user workspaces and sessions (git-ignored)
-└── secrets/                # Google OAuth files (git-ignored)
+├── frontend/                     # work in progress
+├── prompts/                      # prompts used to build the project (EN and ES)
+├── CLAUDE.md                     # development guidelines for Claude Code
+├── data/                         # created at runtime: Claude agent config, workspaces, sessions (git-ignored)
+├── logs/                         # created at runtime: agents.jsonl (git-ignored)
+└── secrets/                      # Google OAuth files (git-ignored)
 ```
 
 Each module follows the same layering: **router → service → repository → model**.
 Dependencies are injected with `Annotated[..., Depends(...)]`; a single session
-factory and a single Gmail client are created in the app lifespan and shared.
-Business errors are domain exceptions translated to HTTP responses in
-`app/api/errors.py` (404, 409, 502).
+factory, Gmail client and Claude agent client are created in the app lifespan
+and shared. Business errors are domain exceptions translated to HTTP responses
+in `app/api/errors.py` (404, 409, 502).
+
+### Email triage
+
+`app/modules/email_processing/triage.py` files incoming emails in three steps:
+
+1. **Keyword rules** classify what they can; the matching label is applied directly.
+2. The rest go to the **classification agent**, which reads the email through
+   read-only tools and returns a structured decision: category, action
+   (keep / archive / spam / trash), mark as read, confidence and reasoning.
+3. The decision is applied on Gmail in a single call. Low-confidence or invalid
+   decisions only get the `Assistant/Review` label; "trash" means the
+   `Assistant/Trash` label, so nothing is deleted without the user.
 
 ## Getting started
 
@@ -171,6 +195,23 @@ uv run pytest          # unit + integration tests
 uv run ruff check app  # lint
 uv run mypy app        # type check
 ```
+
+### Logs
+
+Logs are structured (structlog) and go to stdout: readable in development,
+JSON in Docker (`LOG_FORMAT=console|json`, `LOG_LEVEL`). Agent activity
+(`channel=agent`) is also written to `logs/agents.jsonl` at the repository root
+(rotating; mounted from the container). Every agent execution has a `run_id`
+that ties together its tool calls, result and the actions applied:
+
+```bash
+docker compose logs -f api                       # everything
+grep '"run_id": "<id>"' ../logs/agents.jsonl     # one agent execution
+```
+
+Secrets (tokens, API keys) are redacted and email bodies are never logged.
+
+### Tests
 
 Integration tests need the database container running (`docker compose up -d db`).
 They use a separate database (`<POSTGRES_DB>_test`, created automatically) and

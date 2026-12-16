@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import logging
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -12,13 +11,14 @@ from typing import Any
 
 import httpx
 
+from app.core.logging import get_logger
 from app.integrations.gmail.exceptions import (
     GmailAuthError,
     GmailNotAuthorized,
     GmailUnavailable,
 )
 
-logger = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 # gmail.modify: read messages and change labels (archive, categories). No permanent delete.
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
@@ -170,7 +170,7 @@ class GmailTokenManager:
         )
         refreshed.save(self._token_file)
         self._token = refreshed
-        logger.info("Gmail token refreshed; expires at %s", refreshed.expiry)
+        log.info("gmail.token.refreshed", expires_at=refreshed.expiry)
         return refreshed
 
 

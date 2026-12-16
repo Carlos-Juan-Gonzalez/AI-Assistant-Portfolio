@@ -8,11 +8,13 @@ from app.api.deps import SessionDep
 from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_router
 from app.core.config import settings
-from app.core.logging import setup_logging
+from app.core.logging import get_logger, setup_logging
 from app.db.session import create_engine_and_session_factory
 from app.integrations.claude_agent.client import ClaudeAgentClient
 from app.integrations.gmail.auth import GmailTokenManager
 from app.integrations.gmail.client import GmailClient
+
+log = get_logger(__name__)
 
 
 @asynccontextmanager
@@ -42,10 +44,18 @@ async def lifespan(app: FastAPI):
         model=settings.claude_agent_model,
     )
 
+    log.info(
+        "api.started",
+        app_env=settings.app_env,
+        log_format=settings.log_format,
+        claude_agent_configured=bool(token or api_key),
+    )
+
     yield
 
     await http.aclose()
     await engine.dispose()
+    log.info("api.stopped")
 
 
 app = FastAPI(
