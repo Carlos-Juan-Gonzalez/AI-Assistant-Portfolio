@@ -1,0 +1,54 @@
+{
+  "app": {
+    "name": "Personal AI"
+  },
+  "common": {
+    "close": "Cerrar"
+  },
+  "nav": {
+    "label": "Navegación",
+    "groups": {
+      "portfolio": "Portfolio",
+      "assistant": "Asistente"
+    },
+    "home": "Inicio",
+    "projects": "Proyectos",
+    "project": "Proyecto",
+    "experience": "Experiencia",
+    "contact": "Contacto",
+    "assistant": "Asistente",
+    "emails": "Correos"
+  },
+  "pages": {
+    "notFound": "Página no encontrada",
+    "forbidden": "Acceso no autorizado"
+  },
+  "sidebar": {
+    "toggle": "Mostrar u ocultar la barra lateral",
+    "title": "Barra lateral",
+    "description": "Navegación y configuración de la página"
+  },
+  "settings": {
+    "title": "Configuración",
+    "theme": "Tema",
+    "language": "Idioma",
+    "role": "Rol (desarrollo)"
+  },
+  "theme": {
+    "light": "Claro",
+    "dark": "Oscuro",
+    "system": "Sistema"
+  },
+  "language": {
+    "es": "Español",
+    "en": "English"
+  },
+  "role": {
+    "visitor": "Visitante",
+    "guest": "Invitado",
+    "owner": "Propietario"
+  },
+  "mascot": {
+    "label": "Mascota del asistente"
+  }
+}

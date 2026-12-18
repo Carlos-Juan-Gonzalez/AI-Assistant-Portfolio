@@ -1,0 +1,7 @@
+pnpm-lock.yaml
+dist/
+coverage/
+.turbo/
+# Generated from the backend's OpenAPI schema
+packages/api-client/openapi.json
+packages/api-client/src/schema.ts

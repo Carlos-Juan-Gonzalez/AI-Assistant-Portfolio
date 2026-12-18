@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+.turbo/
+*.tsbuildinfo
+# Local Vite overrides (.env.development is committed: public values only)
+.env.local
+.env.*.local

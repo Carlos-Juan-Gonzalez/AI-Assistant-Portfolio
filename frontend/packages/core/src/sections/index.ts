@@ -1,0 +1,16 @@
+export {
+  buildSectionPath,
+  getSection,
+  isSectionId,
+  navSections,
+  SECTION_GROUPS,
+  SECTION_IDS,
+  SECTIONS,
+  sectionsForRole,
+  type IconName,
+  type Section,
+  type SectionDefinition,
+  type SectionGroup,
+  type SectionId,
+  type SectionParams,
+} from "./registry";

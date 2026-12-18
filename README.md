@@ -1,14 +1,17 @@
 # Personal AI Assistant
 
-Backend for a personal assistant that reads and organises your Gmail inbox.
-It pulls messages through the Gmail API, stores them in PostgreSQL and exposes
-a REST API to list, categorise, archive and trash emails.
+Portfolio and personal assistant. The backend reads and organises your Gmail
+inbox: it pulls messages through the Gmail API, stores them in PostgreSQL and
+exposes a REST API to list, categorise, archive and trash emails. The frontend
+is a monorepo for the web client (and, later, desktop and mobile clients).
 
 > **Status:** work in progress. The emails module, the Gmail integration, the
 > Claude Agent SDK connection and the email triage pipeline (keyword rules +
 > classification agent) are implemented and tested. The triage pipeline is not
-> wired to a route or worker yet; `auth`, the background `worker` and the
-> `frontend` are placeholders (see the README in each folder).
+> wired to a route or worker yet; `auth` and the background `worker` are
+> placeholders. The web frontend has its structure (layout, theme, i18n,
+> routes, role preparation) but no content, chat or auth yet; see
+> [frontend/README.md](frontend/README.md).
 
 ## Tech stack
 
@@ -20,6 +23,9 @@ a REST API to list, categorise, archive and trash emails.
 - **Claude Agent SDK** for the AI agents (in-process MCP tools, structured output)
 - **structlog** for structured logging
 - **pytest** + **pytest-asyncio**, **ruff**, **mypy**, managed with **uv**
+- Frontend: **pnpm** workspaces + **Turborepo**, **Vite** + **React** +
+  **TypeScript**, **Tailwind CSS** + **shadcn/ui**, **React Router**,
+  **TanStack Query**, **Zustand**, **i18next**, **Vitest** + **Testing Library**
 
 ## Project structure
 
@@ -43,10 +49,20 @@ a REST API to list, categorise, archive and trash emails.
 │   │       ├── unit/             # no infrastructure: fakes for Gmail and the agent
 │   │       └── integration/      # real PostgreSQL (separate _test database)
 │   ├── .env.example
-│   ├── docker-compose.yml
+│   ├── docker-compose.yml        # API + PostgreSQL
 │   ├── Dockerfile
 │   └── pyproject.toml
-├── frontend/                     # work in progress
+├── frontend/                     # pnpm + Turborepo monorepo (see frontend/README.md)
+│   ├── apps/
+│   │   └── web/                  # Vite + React web app: layout, theme, i18n, routes, pages
+│   ├── packages/
+│   │   ├── core/                 # shared logic without UI: roles, section registry, i18n, chat contracts
+│   │   ├── tokens/               # design tokens shared by web and mobile (no dependencies)
+│   │   ├── api-client/           # API types and client generated from the backend OpenAPI schema
+│   │   └── config/               # shared TypeScript, ESLint and Prettier config
+│   ├── docker-compose.yml        # web dev server
+│   └── Dockerfile
+├── docker-compose.yml            # whole stack: includes backend/ and frontend/ compose files
 ├── prompts/                      # prompts used to build the project (EN and ES)
 ├── CLAUDE.md                     # development guidelines for Claude Code
 ├── data/                         # created at runtime: Claude agent config, workspaces, sessions (git-ignored)
@@ -137,12 +153,17 @@ deleted by the user that created it. In Docker, `data/` lives in the
 
 ### 4. Run with Docker
 
+Whole stack (API, database and web dev server) from the repository root:
+
 ```bash
-cd backend
 docker compose up --build -d
 docker compose exec api uv run --no-sync alembic upgrade head
 ```
 
+Backend only: run the same commands from `backend/`. Both files use the
+Compose project `personal-ai`, so use one entry point at a time.
+
+- Web: <http://localhost:5173>
 - API: <http://localhost:8000>
 - Interactive docs: <http://localhost:8000/docs>
 
@@ -161,6 +182,27 @@ export DATABASE_URL="$(grep ^DATABASE_URL .env | cut -d= -f2- | sed 's/@db:/@loc
 uv run alembic upgrade head
 uv run uvicorn app.api.main:app --reload
 ```
+
+## Frontend
+
+```bash
+cd frontend
+pnpm install     # Node.js 24+, pnpm 12
+pnpm dev         # http://localhost:5173
+pnpm check       # lint + typecheck + tests
+```
+
+Details (architecture, commands, Docker) in [frontend/README.md](frontend/README.md).
+
+### Connecting the web to the API
+
+| Variable | Where | Default | Purpose |
+| --- | --- | --- | --- |
+| `CORS_ORIGINS` | `backend/.env` (JSON list) | `["http://localhost:5173","http://127.0.0.1:5173"]` | Browser origins allowed to call the API. Explicit origins only: `*` is rejected. |
+| `VITE_API_URL` | `frontend/apps/web/.env.development`, or the environment | `http://localhost:8000` | API base URL used by the web. Public: it is embedded in the bundle, never put secrets in `VITE_*`. |
+
+In Docker, `VITE_API_URL` is still `http://localhost:8000`: the browser, not
+the container, calls the API.
 
 ## API
 

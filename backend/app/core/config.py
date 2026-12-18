@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +21,9 @@ class Settings(BaseSettings):
 
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    # Browser origins allowed to call the API (CORS). JSON list in the env, e.g.
+    # CORS_ORIGINS='["http://localhost:5173"]'. Default: the local Vite dev server.
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     database_url: str
     # Optional; integration tests derive it from database_url when unset.
@@ -51,6 +54,13 @@ class Settings(BaseSettings):
     # Each agent classification is a Claude Code subprocess: keep it low.
     email_triage_concurrency: int = 3
     email_triage_max_turns: int = 8
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _no_wildcard_origin(cls, origins: list[str]) -> list[str]:
+        if "*" in origins:
+            raise ValueError("CORS_ORIGINS must list explicit origins, not '*'")
+        return [origin.rstrip("/") for origin in origins]
 
     model_config = SettingsConfigDict(
         env_file=".env",
