@@ -1,0 +1,4 @@
+{
+  "extends": "@personal-ai/config/tsconfig/base.json",
+  "include": ["vite.config.ts"]
+}

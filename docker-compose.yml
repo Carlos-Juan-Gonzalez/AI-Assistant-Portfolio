@@ -1,0 +1,8 @@
+# Whole stack: API + PostgreSQL (backend/) and the web dev server (frontend/).
+#   docker compose up --build -d
+# Each included file keeps its own directory for relative paths and .env.
+name: personal-ai
+
+include:
+  - backend/docker-compose.yml
+  - frontend/docker-compose.yml

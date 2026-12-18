@@ -8,18 +8,24 @@ file-level detail). Never document planned components as if they existed.
 
 ## Project overview
 
-Personal AI assistant that reads and organises the user's Gmail inbox. The
-backend (FastAPI) pulls messages through the Gmail API, stores them in
+Portfolio and personal AI assistant. The backend (FastAPI) reads and
+organises the user's Gmail inbox: it pulls messages through the Gmail API, stores them in
 PostgreSQL and exposes a REST API to list, categorise, archive and trash emails.
 An email triage pipeline classifies messages with programmatic keyword rules
 first and hands the rest to a Claude agent (Claude Agent SDK), then applies the
-resulting labels/actions on Gmail.
+resulting labels/actions on Gmail. The frontend is a pnpm + Turborepo
+monorepo; the web app is the first client, later wrapped by a desktop app
+(Tauri) and joined by a mobile app (Expo/React Native) on the same backend.
 
 Status: `emails`, the Gmail integration, the Claude Agent SDK connection and the
 `email_processing` module (keyword rules + triage agent) exist and are unit
-tested. `modules/auth/`, `worker/` and `frontend/` are empty placeholders. The
-triage pipeline is not wired to any route or worker yet, and keyword rules live
-in memory (`rules/store.py`, provisional).
+tested. `modules/auth/` and `worker/` are empty placeholders. The triage
+pipeline is not wired to any route or worker yet, and keyword rules live in
+memory (`rules/store.py`, provisional). The web frontend has its structure
+only: layout (sidebar + content + empty chat slot), theme, i18n (ES/EN),
+registry-driven routes with role preparation, empty pages, the mascot icon and
+a generated API client. Not implemented: chat (only contracts), email views,
+auth (roles are a client-side switch in development), Tauri and Expo.
 
 ## Commands
 
@@ -48,6 +54,30 @@ uv run python -m app.integrations.gmail.authorize      # one-off Gmail OAuth (wr
 uv run python -m app.integrations.claude_agent.check   # Claude Agent SDK connection check
 ```
 
+Frontend, from `frontend/` (Node.js 24+, pnpm 12):
+
+```bash
+pnpm install                         # all workspace packages
+pnpm dev                             # Vite dev server, http://localhost:5173
+pnpm build                           # apps/web/dist
+pnpm lint | pnpm typecheck | pnpm test   # ESLint, tsc --noEmit, Vitest (every package, via turbo)
+pnpm check                           # lint + typecheck + test
+pnpm format                          # Prettier
+pnpm api:generate                    # regenerate packages/api-client from the running API
+pnpm --filter @personal-ai/api-client generate --file <openapi.json>   # ... from a schema file
+pnpm --filter @personal-ai/core test # one package
+```
+
+Docker, from the repository root (`docker-compose.yml` includes
+`backend/docker-compose.yml` and `frontend/docker-compose.yml`, project
+`personal-ai`):
+
+```bash
+docker compose up --build -d         # api + db + web (Vite dev server, source mounted)
+docker compose up --build -d --renew-anon-volumes web   # after frontend dependency changes
+cd frontend && docker compose up --build -d             # web only
+```
+
 Agent activity log during development: `logs/agents.jsonl` at the repo root
 (also in Docker, through the `../logs` bind mount).
 
@@ -60,13 +90,46 @@ structural change updates both.
 .
 ├── CLAUDE.md
 ├── README.md
+├── docker-compose.yml          # whole stack: includes backend/ and frontend/ compose files
 ├── prompts/                    # prompts used to build the project (prompts_EN.md, prompts_ES.md)
-├── frontend/                   # placeholder (README only)
+├── frontend/                   # pnpm workspaces + Turborepo (README.md: frontend docs)
+│   ├── package.json, pnpm-workspace.yaml, pnpm-lock.yaml, turbo.json, prettier.config.js
+│   ├── Dockerfile, docker-compose.yml, .dockerignore   # web dev server (no production stage)
+│   ├── apps/
+│   │   └── web/                # Vite + React + TS, Tailwind CSS 4 + shadcn/ui
+│   │       ├── index.html      # inline script: applies the saved theme before paint
+│   │       ├── vite.config.ts  # dev server (SPA fallback, optional polling) + Vitest config
+│   │       ├── .env.development  # VITE_API_URL (public values only)
+│   │       ├── components.json # shadcn/ui config
+│   │       └── src/
+│   │           ├── main.tsx    # browser router from buildRoutes(), favicon, providers
+│   │           ├── app/        # AppProviders (Query, i18n), routes.tsx (from the registry),
+│   │           │               #   stores.ts (preferences in localStorage), theme.ts, i18n.ts
+│   │           ├── layout/     # AppLayout (slots), AppSidebar, SettingsMenu, ChatSlot, sectionIcons
+│   │           ├── routing/    # RequireRole
+│   │           ├── pages/      # PageShell, one page per section, NotFound, Forbidden, sectionPages.ts
+│   │           ├── components/ # Mascot.tsx, ui/ (shadcn: sidebar, sheet, dropdown-menu...)
+│   │           ├── hooks/      # use-mobile (sidebar overlay breakpoint)
+│   │           ├── theme/      # tokens-plugin.ts (tokens -> CSS variables + Tailwind theme)
+│   │           ├── lib/        # api.ts (client instance), favicon.ts, utils.ts (cn)
+│   │           └── test/       # setup.ts, media.ts, renderApp.tsx
+│   └── packages/
+│       ├── core/src/           # no UI, no DOM (shared with React Native)
+│       │   ├── auth/           # Role, hasRole(), session store (useSession, useRole)
+│       │   ├── sections/       # SECTIONS registry, navSections(), buildSectionPath()
+│       │   ├── chat/           # contracts only: ChatTransport, ChatEvent, ChatAction, PresentationMode
+│       │   ├── guide/          # GUIDE_ATTRIBUTE (data-guide)
+│       │   ├── i18n/           # locales/es.json + en.json, createI18n(), pickLanguage()
+│       │   ├── preferences/    # preferences store (injected storage), resolveTheme(), layoutSlotOrder()
+│       │   └── mascot/         # mascot SVG geometry (export @personal-ai/core/mascot)
+│       ├── tokens/src/         # design tokens (@personal-ai/tokens): plain data, no dependencies
+│       ├── api-client/         # openapi.json + src/schema.ts (generated), src/index.ts, scripts/generate.mjs
+│       └── config/             # tsconfig/{base,react,web}.json, eslint/{base,react}.js, prettier.js
 ├── secrets/                    # PROTECTED: credentials.json, token.json (git-ignored)
 ├── data/                       # created at runtime: Claude agent config, workspaces, sessions (git-ignored)
 ├── logs/                       # created at runtime: agents.jsonl, rotating (git-ignored)
 └── backend/
-    ├── pyproject.toml, uv.lock, Dockerfile, docker-compose.yml, alembic.ini, .env.example
+    ├── pyproject.toml, uv.lock, Dockerfile, docker-compose.yml (api + db), alembic.ini, .env.example
     └── app/
         ├── api/
         │   ├── main.py         # FastAPI app + lifespan: logging, engine/session factory,
@@ -113,7 +176,7 @@ structural change updates both.
         ├── worker/             # placeholder (empty main.py/jobs.py + README)
         ├── alembic/            # migrations
         └── test/
-            ├── unit/           # conftest.py (fixtures), fakes.py (FakeGmail, FakeAgent...), test_*.py
+            ├── unit/           # conftest.py (fixtures), fakes.py (FakeGmail, FakeAgent...), test_*.py (incl. test_cors.py)
             └── integration/    # real PostgreSQL (<db>_test) + in-memory FakeGmailClient
 ```
 
@@ -153,6 +216,68 @@ structural change updates both.
 - **Dependencies between components:** `modules/*` may use `integrations/*`,
   `db/*` and `core/*`; integrations never import modules; `core` imports
   nothing from the app except `core.config`.
+- **CORS:** `CORSMiddleware` in `api/main.py` with `Settings.cors_origins`
+  (`CORS_ORIGINS`, JSON list; default the local Vite dev server). A validator
+  rejects `*`; no credentials until auth exists.
+
+## Frontend architecture
+
+- **Monorepo** (`frontend/`, pnpm workspaces + Turborepo): `apps/*` are
+  clients with their own UI (`web` today; `desktop` will wrap the web build
+  with Tauri, `mobile` will be Expo), `packages/*` are shared. Internal
+  packages export TypeScript source (no build step).
+- **`packages/core`** is UI-free and DOM-free so React Native can reuse it:
+  its tsconfig has no `DOM` lib and its ESLint config forbids `react-dom`,
+  `react-router`, Radix, lucide-react and browser globals. Platform pieces are
+  injected (`createPreferencesStore(storage)`). Apps import i18n hooks
+  (`useTranslation`, `I18nextProvider`) from core. The UI lives in each app.
+- **`packages/api-client`** is generated from the backend OpenAPI schema
+  (`openapi.json` + `src/schema.ts`): never edit them by hand; regenerate after
+  any API change (`pnpm api:generate`). `createApiClient(baseUrl)` returns an
+  `openapi-fetch` client; the web instance is `apps/web/src/lib/api.ts`.
+- **`packages/tokens`** holds only the design tokens (see below); it depends
+  on nothing and nothing UI-related may be added to it.
+- **Section registry** (`core/src/sections/registry.ts`): closed list of
+  destinations (path, title key, icon name, `minRole`, `inNav`, group). It is
+  the single source for routes (`apps/web/src/app/routes.tsx`), the sidebar and
+  the chat's future `navigate` targets. Each section maps to a page in
+  `pages/sectionPages.ts` (`Record<SectionId, ...>`: missing pages do not
+  compile). Icons are names; each app maps them (`layout/sectionIcons.ts`).
+- **Roles** `visitor | guest | owner` (`core/src/auth`): the session store
+  defaults to `visitor`; the settings menu switches role only in development
+  (`import.meta.env.DEV`). Navigation is filtered by role and `RequireRole`
+  renders the forbidden page at the same URL. The frontend only hides or
+  shows: real authorization belongs to the backend once auth exists. No
+  tokens, cookies or credentials in the client stores.
+- **Layout slots:** `AppLayout` renders sidebar, content and chat in the
+  order from `layoutSlotOrder(sidebarSide)`; mirroring the layout is the
+  `sidebarSide` preference, not another layout (default left, no UI for it
+  yet). The chat slot is empty. Below `md` the sidebar is an overlay sheet.
+- **Chat contracts** (`core/src/chat`, types only, no implementation, not even
+  simulated): `ChatTransport.send()` yields `ChatEvent`s (`text_delta`,
+  `message_end`, `error`, `action`), independent of the LLM provider;
+  `ChatAction` is `navigate` (registry `SectionId` + params) or `point_at`
+  (guide anchor id + text); `PresentationMode` is `centered | docked-left |
+  docked-right | floating | guide`. Elements the chat may point at carry
+  `data-guide="<id>"` (stable kebab-case, unique per page: `page-<section>`,
+  `nav-<section>`, `settings`).
+- **Design tokens** (`packages/tokens`, `@personal-ai/tokens`): colours
+  (light/dark, semantic names), spacing unit, radii and fonts as plain data,
+  the only place to edit them. It is its own package, with no dependencies and
+  an ESLint rule forbidding any import in its source, so a client consuming
+  the tokens pulls in nothing else (not core's zustand/i18next/React). `apps/web/src/theme/tokens-plugin.ts` turns them into CSS variables
+  and Tailwind theme values; the mobile app (NativeWind) will consume the
+  same data. Do not hard-code colours in components or in `index.css`.
+- **Theme:** CSS variables (light on `:root`, dark on `.dark`). Default
+  follows `prefers-color-scheme`; the choice (light/dark/system) is persisted
+  in `localStorage` under `personal-ai:preferences` (no cookies: no SSR) and
+  applied before paint by the inline script in `index.html` (keep its key in
+  sync with `PREFERENCES_STORAGE_KEY`; a test checks it).
+- **Mascot:** geometry in `core/src/mascot` (single source, states via
+  `MascotState`); `components/Mascot.tsx` draws it with `currentColor` and the
+  `--mascot-*` tokens, and `lib/favicon.ts` builds the favicon from it.
+- **Server data:** TanStack Query provider only (`app/AppProviders.tsx`);
+  queries will wrap the api-client.
 
 ## Development guidelines
 
@@ -213,6 +338,25 @@ structural change updates both.
   whole execution: tools, SDK session result (`agent.session.finished`: turns,
   cost, usage) and the decision applied (`triage.applied`).
 
+### Frontend
+
+- TypeScript `strict` (shared `packages/config/tsconfig`, with
+  `noUncheckedIndexedAccess`); `pnpm check` and `pnpm format:check` must pass.
+- No visible text in components (labels, aria texts included): add the key to
+  both `core/src/i18n/locales/es.json` and `en.json` (a test checks they have
+  the same keys; ESLint's `i18next/no-literal-string` catches JSX text).
+- Never put secrets in the frontend or in `VITE_*` variables: they are public
+  in the bundle. `VITE_API_URL` is the only one today.
+- New destinations go into the section registry, never as hand-written routes
+  or sidebar entries.
+- shadcn/ui components are added with `pnpm dlx shadcn@latest add <name>` from
+  `apps/web` and then owned by the repo: check the dependencies it adds, keep
+  texts translated and remove any cookie persistence.
+- Tests: Vitest, next to the code (`*.test.ts(x)`). `core` runs in Node; the
+  web runs in jsdom with Testing Library, rendering the real app at a URL with
+  `src/test/renderApp.tsx` (memory router, real providers). `src/test/setup.ts`
+  resets stores, `localStorage` and i18n after each test.
+
 ### Style and tests
 
 - `uv run ruff check app` must pass. Format new or edited code with ruff, but do
@@ -239,15 +383,40 @@ explicit authorization from the user:
 ## Dependency management
 
 - Do not install, remove, upgrade or downgrade dependencies without telling the
-  user and getting explicit approval.
+  user and getting explicit approval. This applies to the backend and the
+  frontend.
 - Before proposing one: explain why it is needed, check whether the current
   dependencies already cover it, and describe its architectural impact.
-- Use `uv add` / `uv add --dev` / `uv remove` so `pyproject.toml` and `uv.lock`
-  stay in sync; commit both. Dev-only tools go in `[dependency-groups] dev`.
+- Backend: use `uv add` / `uv add --dev` / `uv remove` so `pyproject.toml` and
+  `uv.lock` stay in sync; commit both. Dev-only tools go in
+  `[dependency-groups] dev`.
+- Frontend: install with pnpm in the package that uses it
+  (`pnpm --filter <package> add [-D] <dep>`, root tools with `pnpm add -Dw`)
+  and commit `pnpm-lock.yaml`. Anything added to `packages/core` must work in
+  React Native. TypeScript stays on 6.0.x while typescript-eslint requires
+  `<6.1`.
 
-Current runtime dependencies: alembic, asyncpg, claude-agent-sdk, fastapi,
-httpx, pydantic-settings, sqlalchemy[asyncio], structlog, tenacity,
+Current backend runtime dependencies: alembic, asyncpg, claude-agent-sdk,
+fastapi, httpx, pydantic-settings, sqlalchemy[asyncio], structlog, tenacity,
 uvicorn[standard]. Dev: google-auth-oauthlib, mypy, pytest, pytest-asyncio, ruff.
+
+Current frontend dependencies:
+
+- root (dev): turbo, typescript, prettier.
+- `packages/config`: eslint, @eslint/js, typescript-eslint,
+  eslint-plugin-react-hooks, eslint-plugin-react-refresh,
+  eslint-plugin-i18next, eslint-config-prettier, globals.
+- `packages/tokens`: none. Dev: eslint, typescript.
+- `packages/core`: zustand, i18next, react-i18next (peer: react). Dev: react,
+  @types/react, vitest, eslint, typescript.
+- `packages/api-client`: openapi-fetch. Dev: openapi-typescript, eslint,
+  globals, typescript.
+- `apps/web`: react, react-dom, react-router, @tanstack/react-query, radix-ui,
+  class-variance-authority, clsx, tailwind-merge, lucide-react. Dev: vite,
+  @vitejs/plugin-react, tailwindcss, @tailwindcss/vite, tw-animate-css,
+  vitest, jsdom, @testing-library/react, @testing-library/jest-dom,
+  @testing-library/user-event, @types/react, @types/react-dom, eslint,
+  globals, typescript.
 
 ## Prompts
 

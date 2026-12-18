@@ -1,0 +1,32 @@
+{
+  "name": "@personal-ai/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./mascot": "./src/mascot/index.ts"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "i18next": "^27.2.13",
+    "react-i18next": "^18.0.3",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@personal-ai/config": "workspace:*",
+    "@types/react": "^19.3.4",
+    "eslint": "^10.17.0",
+    "react": "^19.3.1",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  }
+}

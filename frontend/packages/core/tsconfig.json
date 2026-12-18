@@ -1,0 +1,8 @@
+{
+  "extends": "@personal-ai/config/tsconfig/react.json",
+  "compilerOptions": {
+    // No "DOM" lib on purpose: core is shared with React Native.
+    "lib": ["ES2023"]
+  },
+  "include": ["src", "*.ts"]
+}

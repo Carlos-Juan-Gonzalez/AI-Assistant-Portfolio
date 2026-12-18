@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.api.deps import SessionDep
@@ -64,6 +65,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Browser clients (web frontend) on other origins. Explicit origins only, never
+# "*"; no credentials until auth exists.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 register_exception_handlers(app)
 app.include_router(api_router, prefix="/api/v1")
 

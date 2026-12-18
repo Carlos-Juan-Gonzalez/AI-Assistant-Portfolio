@@ -1,0 +1,27 @@
+# Web frontend (Vite dev server). Usually started from the root docker-compose.yml.
+name: personal-ai
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: personal-ai-web
+    environment:
+      # The browser calls the API, so this is the host-side URL, not http://api:8000.
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+      DEV_HOST: 0.0.0.0
+      # Bind mounts from Windows/macOS do not forward file events: poll for HMR.
+      DEV_WATCH_POLLING: "true"
+    volumes:
+      - .:/app
+      # Keep the container's node_modules (Linux binaries) out of the bind mount.
+      - /app/node_modules
+      - /app/apps/web/node_modules
+      - /app/packages/core/node_modules
+      - /app/packages/api-client/node_modules
+      - /app/packages/config/node_modules
+      - /app/packages/tokens/node_modules
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
+    restart: unless-stopped

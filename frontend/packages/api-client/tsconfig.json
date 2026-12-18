@@ -1,0 +1,8 @@
+{
+  "extends": "@personal-ai/config/tsconfig/base.json",
+  "compilerOptions": {
+    // fetch/Request types come from DOM; React Native provides the same globals.
+    "lib": ["ES2023", "DOM"]
+  },
+  "include": ["src"]
+}

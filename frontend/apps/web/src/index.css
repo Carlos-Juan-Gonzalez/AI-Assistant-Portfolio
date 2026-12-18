@@ -1,0 +1,17 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* Colours, radii, spacing and fonts come from the shared design tokens. */
+@plugin "./theme/tokens-plugin.ts";
+
+/* Dark mode is the .dark class on <html> (set before paint by index.html). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+  }
+}
