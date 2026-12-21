@@ -109,6 +109,140 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/keyword-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Keyword Groups */
+        get: operations["list_keyword_groups_api_v1_keyword_rules_get"];
+        put?: never;
+        /** Create Keyword Group */
+        post: operations["create_keyword_group_api_v1_keyword_rules_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/keyword-rules/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Keyword Group */
+        get: operations["get_keyword_group_api_v1_keyword_rules__group_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Keyword Group */
+        delete: operations["delete_keyword_group_api_v1_keyword_rules__group_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update Keyword Group */
+        patch: operations["update_keyword_group_api_v1_keyword_rules__group_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/keyword-rules/{group_id}/keywords": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Keywords
+         * @description All or nothing: a keyword already in the group (ignoring case and accents) -> 409.
+         */
+        post: operations["add_keywords_api_v1_keyword_rules__group_id__keywords_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Keyword
+         * @description Removing the last keyword leaves the group empty and inactive.
+         */
+        delete: operations["remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Triage
+         * @description Keyword-only triage over Gmail messages.
+         *
+         *     Dry run unless `dry_run=false` AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is
+         *     true; `dry_run_forced` tells when a real run was refused by the setting.
+         */
+        post: operations["run_triage_api_v1_triage_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Triage Results */
+        get: operations["list_triage_results_api_v1_triage_results_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/results/{result_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Triage Result */
+        get: operations["get_triage_result_api_v1_triage_results__result_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -147,6 +281,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * DecisionSource
+         * @enum {string}
+         */
+        DecisionSource: "keyword" | "agent" | "none";
         /** EmailBase */
         EmailBase: {
             /** Gmail Id */
@@ -208,6 +347,12 @@ export interface components {
              */
             parts: components["schemas"]["EmailPartCreate"][];
         };
+        /**
+         * EmailField
+         * @description Parts of an email that classifiers can inspect.
+         * @enum {string}
+         */
+        EmailField: "subject" | "body";
         /** EmailPartCreate */
         EmailPartCreate: {
             /** Mime Type */
@@ -278,6 +423,265 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /**
+         * KeywordGroupCreate
+         * @description A new group. Without keywords it must be created inactive.
+         */
+        KeywordGroupCreate: {
+            /** Label */
+            label: string;
+            /**
+             * Fields
+             * @default [
+             *       "subject",
+             *       "body"
+             *     ]
+             */
+            fields: components["schemas"]["EmailField"][];
+            /**
+             * Min Matches
+             * @default 1
+             */
+            min_matches: number;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Keywords
+             * @default []
+             */
+            keywords: string[];
+        };
+        /** KeywordGroupRead */
+        KeywordGroupRead: {
+            /** Id */
+            id: number;
+            /** Label */
+            label: string;
+            /** Fields */
+            fields: components["schemas"]["EmailField"][];
+            /** Min Matches */
+            min_matches: number;
+            /** Is Active */
+            is_active: boolean;
+            /** Keywords */
+            keywords: components["schemas"]["KeywordRead"][];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * KeywordGroupUpdate
+         * @description Partial update: only the fields sent are changed.
+         */
+        KeywordGroupUpdate: {
+            /** Label */
+            label?: string | null;
+            /** Fields */
+            fields?: components["schemas"]["EmailField"][] | null;
+            /** Min Matches */
+            min_matches?: number | null;
+            /** Is Active */
+            is_active?: boolean | null;
+        };
+        /** KeywordMatch */
+        KeywordMatch: {
+            /** Keyword */
+            keyword: string;
+            field: components["schemas"]["EmailField"];
+            /** Count */
+            count: number;
+        };
+        /** KeywordRead */
+        KeywordRead: {
+            /** Id */
+            id: number;
+            /** Keyword */
+            keyword: string;
+            /** Normalized Keyword */
+            normalized_keyword: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+        };
+        /** KeywordsAdd */
+        KeywordsAdd: {
+            /** Keywords */
+            keywords: string[];
+        };
+        /**
+         * TriageAction
+         * @description Where the email ends up after being labelled.
+         * @enum {string}
+         */
+        TriageAction: "keep" | "archive" | "spam" | "trash";
+        /** TriageResultPage */
+        TriageResultPage: {
+            /** Items */
+            items: components["schemas"]["TriageResultRead"][];
+            /** Total */
+            total: number;
+            /** Offset */
+            offset: number;
+            /** Limit */
+            limit: number;
+        };
+        /** TriageResultRead */
+        TriageResultRead: {
+            /** Id */
+            id: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Batch Id */
+            batch_id: string;
+            /** Run Id */
+            run_id: string | null;
+            /** Gmail Id */
+            gmail_id: string;
+            /** Thread Id */
+            thread_id: string | null;
+            /** Sender */
+            sender: string | null;
+            /** Subject */
+            subject: string | null;
+            /** Email Date */
+            email_date: string | null;
+            source: components["schemas"]["DecisionSource"];
+            status: components["schemas"]["TriageStatus"];
+            /** Dry Run */
+            dry_run: boolean;
+            /** Category */
+            category: string | null;
+            /** Rule Group Id */
+            rule_group_id: number | null;
+            /** Matched Keywords */
+            matched_keywords: components["schemas"]["KeywordMatch"][];
+            /** Score */
+            score: number | null;
+            action: components["schemas"]["TriageAction"] | null;
+            /** Mark As Read */
+            mark_as_read: boolean;
+            /** Confidence */
+            confidence: number | null;
+            /** Reasoning */
+            reasoning: string | null;
+            /** Added Labels */
+            added_labels: string[];
+            /** Removed Labels */
+            removed_labels: string[];
+            /** Labels To Create */
+            labels_to_create: string[];
+            /** Error */
+            error: string | null;
+        };
+        /** TriageRunReport */
+        TriageRunReport: {
+            /** Batch Id */
+            batch_id: string;
+            /** Requested Dry Run */
+            requested_dry_run: boolean;
+            /** Dry Run */
+            dry_run: boolean;
+            /** Dry Run Forced */
+            dry_run_forced: boolean;
+            summary: components["schemas"]["TriageRunSummary"];
+            /**
+             * Skipped Gmail Ids
+             * @default []
+             */
+            skipped_gmail_ids: string[];
+            /**
+             * Results
+             * @default []
+             */
+            results: components["schemas"]["TriageResultRead"][];
+        };
+        /** TriageRunRequest */
+        TriageRunRequest: {
+            /**
+             * Limit
+             * @description Maximum number of emails to PROCESS.
+             * @default 20
+             */
+            limit: number;
+            /**
+             * Query
+             * @description Gmail search syntax.
+             */
+            query?: string | null;
+            /**
+             * Labels
+             * @default [
+             *       "INBOX"
+             *     ]
+             */
+            labels: string[];
+            /**
+             * Dry Run
+             * @description Only plan the changes. Forced while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false.
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Reprocess
+             * @description Also process emails already applied in Gmail.
+             * @default false
+             */
+            reprocess: boolean;
+        };
+        /** TriageRunSummary */
+        TriageRunSummary: {
+            /**
+             * Examined
+             * @default 0
+             */
+            examined: number;
+            /**
+             * Processed
+             * @default 0
+             */
+            processed: number;
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
+            /**
+             * Matched
+             * @default 0
+             */
+            matched: number;
+            /**
+             * No Match
+             * @default 0
+             */
+            no_match: number;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+        };
+        /**
+         * TriageStatus
+         * @description What happened to one email in one run (triage_results.status).
+         * @enum {string}
+         */
+        TriageStatus: "applied" | "dry_run" | "no_match" | "needs_review" | "failed";
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -573,6 +977,336 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EmailRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_keyword_groups_api_v1_keyword_rules_get: {
+        parameters: {
+            query?: {
+                active?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_keyword_group_api_v1_keyword_rules_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KeywordGroupCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_keyword_group_api_v1_keyword_rules__group_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_keyword_group_api_v1_keyword_rules__group_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_keyword_group_api_v1_keyword_rules__group_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KeywordGroupUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_keywords_api_v1_keyword_rules__group_id__keywords_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KeywordsAdd"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: number;
+                keyword_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeywordGroupRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_triage_api_v1_triage_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriageRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageRunReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_triage_results_api_v1_triage_results_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["TriageStatus"] | null;
+                source?: components["schemas"]["DecisionSource"] | null;
+                category?: string | null;
+                dry_run?: boolean | null;
+                batch_id?: string | null;
+                gmail_id?: string | null;
+                date_from?: string | null;
+                date_to?: string | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageResultPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_triage_result_api_v1_triage_results__result_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                result_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageResultRead"];
                 };
             };
             /** @description Validation Error */

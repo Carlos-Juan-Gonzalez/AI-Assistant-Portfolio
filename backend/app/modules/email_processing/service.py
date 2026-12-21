@@ -2,31 +2,35 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Protocol
 
+from app.core.logging import get_logger
 from app.modules.email_processing.classifiers.base import Classifier
-from app.modules.email_processing.classifiers.keyword import (
-    KeywordClassifier,
-    normalize,
-)
+from app.modules.email_processing.classifiers.keyword import normalize_keyword
 from app.modules.email_processing.exceptions import (
+    InvalidKeywordGroup,
+    KeywordGroupNotFound,
     KeywordProposalAlreadyResolved,
     KeywordProposalNotFound,
 )
+from app.modules.email_processing.models import KeywordRuleGroup
 from app.modules.email_processing.plain_text import EmailPartLike, extract_body_text
+from app.modules.email_processing.repository import KeywordRuleRepository
 from app.modules.email_processing.rules.keyword_rules import (
-    DEFAULT_KEYWORD_RULES,
+    RESERVED_GMAIL_LABELS,
+    RESERVED_GMAIL_PREFIX,
     KeywordRule,
 )
-from app.modules.email_processing.rules.store import (
-    KeywordProposalStore,
-    KeywordRuleStore,
-)
+from app.modules.email_processing.rules.store import KeywordProposalStore
 from app.modules.email_processing.schemas import (
     EmailContent,
     KeywordChangeProposal,
     KeywordChangeRequest,
+    KeywordGroupCreate,
+    KeywordGroupUpdate,
     ProcessingResult,
     ProposalStatus,
 )
+
+log = get_logger(__name__)
 
 
 class EmailLike(Protocol):
@@ -42,18 +46,13 @@ class EmailLike(Protocol):
     def parts(self) -> Sequence[EmailPartLike]: ...
 
 
-def default_classifiers(rule_store: KeywordRuleStore | None = None) -> list[Classifier]:
-    """Pass the same `rule_store` as KeywordRulesService so approved changes apply."""
-    return [KeywordClassifier(rule_store or KeywordRuleStore(DEFAULT_KEYWORD_RULES))]
-
-
 class EmailProcessingService:
     """Processes emails coming from the `emails` module: plain text + classification."""
 
-    def __init__(self, classifiers: Sequence[Classifier] | None = None) -> None:
-        self._classifiers = (
-            list(classifiers) if classifiers is not None else default_classifiers()
-        )
+    def __init__(self, classifiers: Sequence[Classifier]) -> None:
+        # e.g. [KeywordClassifier(snapshot)]: the rules come from the database,
+        # loaded once per triage run (KeywordRuleRepository.list_active_rules).
+        self._classifiers = list(classifiers)
 
     def extract_content(self, email: EmailLike) -> EmailContent:
         return EmailContent(
@@ -75,19 +74,126 @@ class EmailProcessingService:
 
 
 class KeywordRulesService:
-    """Keyword rules and the proposals to change them.
+    """Keyword rule groups (PostgreSQL) and the proposals to change them.
 
-    Agents may only `propose`; nothing changes until the user calls `approve`.
+    The user manages the groups (API). Agents may only `propose`; nothing
+    changes until the user calls `approve`. Proposals are kept in memory
+    (KeywordProposalStore, provisional).
+
+    Group invariants (empty groups are always inactive, an active group has at
+    least `min_matches` keywords) are checked by the repository on the state
+    it commits.
     """
 
     def __init__(
-        self, rules: KeywordRuleStore, proposals: KeywordProposalStore
+        self,
+        rules: KeywordRuleRepository,
+        proposals: KeywordProposalStore,
+        *,
+        internal_labels: Sequence[str] = (),
     ) -> None:
         self._rules = rules
         self._proposals = proposals
+        # Triage's own labels (pending trash, review): never a rule label.
+        self._internal = {label.casefold() for label in internal_labels}
 
-    def list_rules(self) -> list[KeywordRule]:
-        return self._rules.list()
+    # --- Groups ----------------------------------------------------------------------
+
+    async def list_rules(self) -> tuple[KeywordRule, ...]:
+        """The active rules, as the classifier uses them."""
+        return await self._rules.list_active_rules()
+
+    async def list_groups(
+        self, *, active: bool | None = None
+    ) -> Sequence[KeywordRuleGroup]:
+        return await self._rules.list_groups(active=active)
+
+    async def get_group(self, group_id: int) -> KeywordRuleGroup:
+        group = await self._rules.get(group_id)
+        if group is None:
+            raise KeywordGroupNotFound(group_id)
+        return group
+
+    async def create_group(self, data: KeywordGroupCreate) -> KeywordRuleGroup:
+        self._check_label(data.label)
+        group = await self._rules.create_group(
+            label=data.label,
+            fields=[field.value for field in data.fields],
+            min_matches=data.min_matches,
+            is_active=data.is_active,
+            keywords=data.keywords,
+        )
+        log.info(
+            "keyword_rules.group.created",
+            group_id=group.id,
+            label=group.label,
+            is_active=group.is_active,
+            keywords=len(group.keywords),
+        )
+        return group
+
+    async def update_group(
+        self, group_id: int, data: KeywordGroupUpdate
+    ) -> KeywordRuleGroup:
+        values = data.model_dump(exclude_unset=True, exclude_none=True)
+        if "label" in values:
+            self._check_label(values["label"])
+        if "fields" in values:
+            values["fields"] = [field.value for field in data.fields or []]
+        group = await self._rules.update_group(group_id, values)
+        if group is None:
+            raise KeywordGroupNotFound(group_id)
+        log.info(
+            "keyword_rules.group.updated",
+            group_id=group_id,
+            label=group.label,
+            changed=sorted(values),
+            is_active=group.is_active,
+        )
+        return group
+
+    async def delete_group(self, group_id: int) -> None:
+        if not await self._rules.delete(group_id):
+            raise KeywordGroupNotFound(group_id)
+        log.info("keyword_rules.group.deleted", group_id=group_id)
+
+    async def add_keywords(
+        self, group_id: int, keywords: Sequence[str]
+    ) -> KeywordRuleGroup:
+        group = await self._rules.add_keywords(group_id, keywords)
+        if group is None:
+            raise KeywordGroupNotFound(group_id)
+        log.info(
+            "keyword_rules.keywords.added",
+            group_id=group_id,
+            label=group.label,
+            keywords=list(keywords),
+        )
+        return group
+
+    async def remove_keyword(self, group_id: int, keyword_id: int) -> KeywordRuleGroup:
+        """Removing the last keyword leaves the group empty and inactive."""
+        group = await self._rules.remove_keyword(group_id, keyword_id)
+        if group is None:
+            raise KeywordGroupNotFound(group_id)
+        log.info(
+            "keyword_rules.keywords.removed",
+            group_id=group_id,
+            label=group.label,
+            keyword_id=keyword_id,
+            remaining=len(group.keywords),
+            is_active=group.is_active,
+        )
+        return group
+
+    def _check_label(self, label: str) -> None:
+        upper = label.upper()
+        if upper in RESERVED_GMAIL_LABELS or upper.startswith(RESERVED_GMAIL_PREFIX):
+            raise InvalidKeywordGroup(f"{label!r} is a Gmail system label")
+        if label.casefold() in self._internal:
+            raise InvalidKeywordGroup(f"{label!r} is reserved for email triage")
+
+    # --- Proposals (agents) -------------------------------------------------------------
 
     def propose(
         self, change: KeywordChangeRequest, *, proposed_by: str
@@ -107,38 +213,42 @@ class KeywordRulesService:
             raise KeywordProposalNotFound(proposal_id)
         return proposal
 
-    def preview(self, proposal: KeywordChangeRequest) -> list[str]:
-        """Keywords the rule would have if approved now (empty: the rule is removed)."""
-        current = self._rules.get(proposal.label)
-        keywords = list(current.keywords) if current else []
-        removed = {normalize(kw) for kw in proposal.remove}
-        keywords = [kw for kw in keywords if normalize(kw) not in removed]
-        seen = {normalize(kw) for kw in keywords}
+    async def preview(self, proposal: KeywordChangeRequest) -> list[str]:
+        """Keywords the group would have if approved now (empty: group left inactive)."""
+        current = await self._rules.get_by_label(proposal.label)
+        keywords = [kw.keyword for kw in current.keywords] if current else []
+        removed = {normalize_keyword(kw) for kw in proposal.remove}
+        keywords = [kw for kw in keywords if normalize_keyword(kw) not in removed]
+        seen = {normalize_keyword(kw) for kw in keywords}
         for kw in proposal.add:
-            if normalize(kw) not in seen:
+            if normalize_keyword(kw) not in seen:
                 keywords.append(kw)
-                seen.add(normalize(kw))
+                seen.add(normalize_keyword(kw))
         return keywords
 
-    def approve(self, proposal_id: str) -> KeywordRule | None:
-        """Apply the proposal to the current rules. Returns the rule, or None if removed."""
+    async def approve(self, proposal_id: str) -> KeywordRuleGroup | None:
+        """Apply the proposal to the groups in the database.
+
+        Returns the group (inactive if left empty), or None when the proposal
+        only removed keywords from a label that has no group.
+        """
         proposal = self._pending(proposal_id)
-        keywords = self.preview(proposal)
-        current = self._rules.get(proposal.label)
-
-        rule: KeywordRule | None = None
-        if keywords:
-            rule = (
-                current.model_copy(update={"keywords": keywords})
-                if current
-                else KeywordRule(label=proposal.label, keywords=keywords)
-            )
-            self._rules.save(rule)
-        else:
-            self._rules.delete(proposal.label)
-
+        self._check_label(proposal.label)
+        group = await self._rules.apply_keyword_change(
+            proposal.label, add=proposal.add, remove=proposal.remove
+        )
         self._resolve(proposal, ProposalStatus.APPROVED)
-        return rule
+        if group is not None:
+            log.info(
+                "keyword_rules.proposal.approved",
+                proposal_id=proposal.id,
+                group_id=group.id,
+                label=group.label,
+                added=proposal.add,
+                removed=proposal.remove,
+                is_active=group.is_active,
+            )
+        return group
 
     def reject(self, proposal_id: str) -> KeywordChangeProposal:
         return self._resolve(self._pending(proposal_id), ProposalStatus.REJECTED)

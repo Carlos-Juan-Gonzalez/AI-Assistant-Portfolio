@@ -74,7 +74,7 @@ def build_keyword_tools(
     async def list_keyword_rules(_args: dict[str, Any]) -> dict[str, Any]:
         lines = [
             f"- {rule.label} (fields: {', '.join(rule.fields)}): {', '.join(rule.keywords)}"
-            for rule in service.list_rules()
+            for rule in await service.list_rules()
         ]
         return _text("\n".join(lines) or "No rules defined.")
 
@@ -91,10 +91,11 @@ def build_keyword_tools(
             return _text(f"Invalid proposal: {exc}", is_error=True)
 
         proposal = service.propose(change, proposed_by=proposed_by)
+        preview = await service.preview(proposal)
         return _text(
             f"Proposal {proposal.id} saved and pending user approval (not applied yet).\n"
             f"Rule '{proposal.label}': +{proposal.add} -{proposal.remove}\n"
-            f"Keywords if approved: {service.preview(proposal) or '(rule removed)'}"
+            f"Keywords if approved: {preview or '(group left empty and inactive)'}"
         )
 
     return [logged_tool(list_keyword_rules), logged_tool(propose_keyword_change)]

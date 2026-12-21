@@ -1,7 +1,7 @@
 """Async client for the Gmail REST API (users.me)."""
 
 from collections.abc import AsyncIterator, Callable, Iterable
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,6 +12,7 @@ from tenacity import (
     stop_after_attempt,
 )
 
+from app.core.config import Settings
 from app.core.logging import get_logger
 from app.integrations.gmail.auth import GmailTokenManager
 from app.integrations.gmail.exceptions import (
@@ -44,6 +45,29 @@ class GmailMessagePage(BaseModel):
     messages: list[GmailMessageRef] = []
     next_page_token: str | None = Field(default=None, alias="nextPageToken")
     result_size_estimate: int = Field(default=0, alias="resultSizeEstimate")
+
+
+class GmailReader(Protocol):
+    """The read-only part of GmailClient: listing messages and labels, reading one."""
+
+    def iter_messages(
+        self,
+        *,
+        query: str | None = None,
+        label_ids: Iterable[str] = (),
+        limit: int | None = None,
+        page_size: int = 100,
+    ) -> AsyncIterator[GmailMessageRef]: ...
+
+    async def get_message(
+        self,
+        message_id: str,
+        *,
+        format: MessageFormat = "full",
+        metadata_headers: Iterable[str] = (),
+    ) -> dict[str, Any]: ...
+
+    async def list_labels(self) -> list[dict[str, Any]]: ...
 
 
 class GmailClient:
@@ -288,3 +312,54 @@ def _error_message(response: httpx.Response) -> str:
         return str(response.json()["error"]["message"])
     except (ValueError, KeyError, TypeError):
         return response.text[:200]
+
+
+class ReadOnlyGmail:
+    """Wraps a Gmail client exposing only its reads (GmailReader).
+
+    Dry-run triage gets this instead of the client: there is no method that
+    could modify the mailbox, not even by bypassing the type checker.
+    """
+
+    def __init__(self, gmail: GmailReader) -> None:
+        self._gmail = gmail
+
+    def iter_messages(
+        self,
+        *,
+        query: str | None = None,
+        label_ids: Iterable[str] = (),
+        limit: int | None = None,
+        page_size: int = 100,
+    ) -> AsyncIterator[GmailMessageRef]:
+        return self._gmail.iter_messages(
+            query=query, label_ids=label_ids, limit=limit, page_size=page_size
+        )
+
+    async def get_message(
+        self,
+        message_id: str,
+        *,
+        format: MessageFormat = "full",
+        metadata_headers: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        return await self._gmail.get_message(
+            message_id, format=format, metadata_headers=metadata_headers
+        )
+
+    async def list_labels(self) -> list[dict[str, Any]]:
+        return await self._gmail.list_labels()
+
+
+def create_gmail_client(http: httpx.AsyncClient, config: Settings) -> GmailClient:
+    """The GmailClient used by the API lifespan and by non-HTTP entry points.
+
+    The token is loaded on the first call, so this works even if
+    secrets/token.json does not exist yet.
+    """
+    tokens = GmailTokenManager(
+        credentials_file=config.gmail_credentials_file,
+        token_file=config.gmail_token_file,
+        http=http,
+    )
+    return GmailClient(http=http, tokens=tokens)

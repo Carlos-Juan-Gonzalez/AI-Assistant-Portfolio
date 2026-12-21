@@ -4,9 +4,14 @@ from typing import Annotated, Any, TypeVar
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.config import Settings, get_settings
 from app.db.base_repository import BaseRepository
 
 RepositoryT = TypeVar("RepositoryT", bound=BaseRepository[Any])
+
+
+# Overridable in tests: app.dependency_overrides[get_settings] = lambda: ...
+SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
 def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:

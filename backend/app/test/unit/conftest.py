@@ -5,13 +5,13 @@ import pytest
 from app.integrations.gmail.client import GmailClient
 from app.modules.email_processing.actions import GmailActions
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
-from app.modules.email_processing.rules.store import KeywordRuleStore
 from app.test.unit.fakes import REVIEW, TRASH, FakeGmail
 
 
 @pytest.fixture
-def rule_store() -> KeywordRuleStore:
-    return KeywordRuleStore([KeywordRule(label="invoice", keywords=["factura"])])
+def rules() -> tuple[KeywordRule, ...]:
+    """Snapshot of the active rules, as a triage run loads it."""
+    return (KeywordRule(id=1, label="invoice", keywords=("factura",)),)
 
 
 @pytest.fixture
@@ -20,10 +20,10 @@ def gmail() -> FakeGmail:
 
 
 @pytest.fixture
-def actions(gmail: FakeGmail, rule_store: KeywordRuleStore) -> GmailActions:
+def actions(gmail: FakeGmail, rules: tuple[KeywordRule, ...]) -> GmailActions:
     return GmailActions(
         cast(GmailClient, gmail),
         trash_label=TRASH,
         review_label=REVIEW,
-        rule_labels=lambda: [rule.label for rule in rule_store.list()],
+        rule_labels=lambda: [rule.label for rule in rules],
     )

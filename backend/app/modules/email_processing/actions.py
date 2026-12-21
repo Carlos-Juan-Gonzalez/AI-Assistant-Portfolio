@@ -1,4 +1,4 @@
-"""Gmail changes that email triage can make.
+"""Gmail changes that email triage can make: planned first, written separately.
 
 Every action is expressed as a LabelChange (label names to add/remove), so
 several actions on one email are merged and sent in a single `modify` call:
@@ -6,17 +6,24 @@ several actions on one email are merged and sent in a single `modify` call:
     label "invoice" + mark as read + archive
       -> add ["invoice"], remove ["UNREAD", "INBOX"]
 
+Planning and writing are different components:
+
+- GmailLabels, CategoryResolver and LabelPlanner only READ Gmail (labels).
+  A LabelPlan says what would change, including the user labels that would
+  have to be created.
+- GmailWriter is the only component that modifies Gmail: it creates the
+  missing labels and sends the `modify` call. Dry-run triage never builds it.
+
 "Trash" never calls Gmail's trash endpoint: it applies the pending-trash label
 (and archives), so the user can review it from the frontend and decide.
 """
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from app.core.logging import get_logger
-from app.integrations.gmail.client import GmailClient
 from app.integrations.gmail.exceptions import GmailApiError
 
 log = get_logger(__name__)
@@ -24,6 +31,18 @@ log = get_logger(__name__)
 INBOX = "INBOX"
 UNREAD = "UNREAD"
 SPAM = "SPAM"
+
+
+class LabelReader(Protocol):
+    async def list_labels(self) -> list[dict[str, Any]]: ...
+
+
+class LabelWriter(LabelReader, Protocol):
+    async def create_label(self, name: str) -> dict[str, Any]: ...
+
+    async def modify_labels(
+        self, message_id: str, *, add: Iterable[str] = (), remove: Iterable[str] = ()
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -52,10 +71,28 @@ ARCHIVE = LabelChange(remove=frozenset({INBOX}))
 MOVE_TO_SPAM = LabelChange(add=frozenset({SPAM}), remove=frozenset({INBOX}))
 
 
-class GmailLabels:
-    """Name -> id lookup of the mailbox labels, cached, creating user labels on demand."""
+def add_label(name: str) -> LabelChange:
+    return LabelChange(add=frozenset({name}))
 
-    def __init__(self, gmail: GmailClient) -> None:
+
+def pending_trash(trash_label: str) -> LabelChange:
+    return LabelChange(add=frozenset({trash_label}), remove=frozenset({INBOX}))
+
+
+# --- Reading (planning) --------------------------------------------------------------------
+
+LabelCreator = Callable[[str], Awaitable[dict[str, Any] | None]]
+
+
+class GmailLabels:
+    """Name -> label lookup of the mailbox labels, cached. Never writes to Gmail.
+
+    `id_for(..., create=...)` lets a writer add a missing label under the same
+    lock (one creation even if several emails need it at once); the creator
+    comes from GmailWriter, this class has no way to create anything itself.
+    """
+
+    def __init__(self, gmail: LabelReader) -> None:
         self._gmail = gmail
         self._by_name: dict[str, dict[str, Any]] | None = None
         self._lock = asyncio.Lock()
@@ -75,13 +112,86 @@ class GmailLabels:
             key=str.casefold,
         )
 
-    async def id_for(self, name: str, *, create: bool = False) -> str | None:
-        async with self._lock:  # one creation even if several emails need it at once
+    async def id_for(
+        self, name: str, *, create: LabelCreator | None = None
+    ) -> str | None:
+        async with self._lock:
             labels = await self._load()
             label = labels.get(name.casefold())
-            if label is None and create:
-                label = await self._create(name)
+            if label is None and create is not None:
+                label = await create(name)
+                if label is None:  # created meanwhile elsewhere: reload
+                    label = (await self._load(refresh=True)).get(name.casefold())
+                else:
+                    labels[name.casefold()] = label
         return label["id"] if label else None
+
+
+class CategoryResolver:
+    """Categories an email can get: keyword rule labels + the user's Gmail labels."""
+
+    def __init__(
+        self,
+        labels: GmailLabels,
+        *,
+        rule_labels: Callable[[], Iterable[str]],
+        internal_labels: Iterable[str],
+    ) -> None:
+        self._labels = labels
+        self._rule_labels = rule_labels
+        self._internal = {name.casefold() for name in internal_labels}
+
+    async def available(self) -> list[str]:
+        """Rule labels first (their spelling wins), internal labels excluded."""
+        seen: dict[str, str] = {}
+        for name in [*self._rule_labels(), *await self._labels.user_label_names()]:
+            if name.casefold() not in self._internal:
+                seen.setdefault(name.casefold(), name)
+        return sorted(seen.values(), key=str.casefold)
+
+    async def resolve(self, category: str | None) -> str | None:
+        """Canonical spelling of an available category; None if missing or unknown."""
+        if not category:
+            return None
+        wanted = category.strip().casefold()
+        return next(
+            (name for name in await self.available() if name.casefold() == wanted),
+            None,
+        )
+
+
+@dataclass(frozen=True)
+class LabelPlan:
+    """Merged change for one email and the user labels it would need to create."""
+
+    change: LabelChange
+    to_create: frozenset[str] = frozenset()
+
+
+class LabelPlanner:
+    def __init__(self, labels: GmailLabels) -> None:
+        self._labels = labels
+
+    async def plan(self, *changes: LabelChange) -> LabelPlan:
+        change = LabelChange.merge(changes)
+        to_create = frozenset(
+            [name for name in change.add if await self._labels.id_for(name) is None]
+        )
+        return LabelPlan(change, to_create)
+
+
+# --- Writing --------------------------------------------------------------------------------
+
+
+class GmailWriter:
+    """The only component that modifies Gmail (label creation and `modify`)."""
+
+    def __init__(self, gmail: LabelWriter, labels: GmailLabels) -> None:
+        self._gmail = gmail
+        self._labels = labels
+
+    async def ensure_label(self, name: str) -> str | None:
+        return await self._labels.id_for(name, create=self._create)
 
     async def _create(self, name: str) -> dict[str, Any] | None:
         try:
@@ -89,78 +199,19 @@ class GmailLabels:
         except GmailApiError as exc:
             if exc.status_code != 409:
                 raise
-            # Created meanwhile (another process, or a lost response): reload.
-            return (await self._load(refresh=True)).get(name.casefold())
+            return None  # created meanwhile (another process, a lost response)
         log.info("gmail.label.created", label=name, label_id=label["id"])
-        assert self._by_name is not None
-        self._by_name[name.casefold()] = label
         return label
 
-
-class GmailActions:
-    """Triage actions on Gmail. Callers validate categories before labelling."""
-
-    def __init__(
-        self,
-        gmail: GmailClient,
-        *,
-        trash_label: str,
-        review_label: str,
-        rule_labels: Callable[[], Iterable[str]] = lambda: (),
-        labels: GmailLabels | None = None,
-    ) -> None:
-        self._gmail = gmail
-        self._labels = labels or GmailLabels(gmail)
-        self.trash_label = trash_label
-        self.review_label = review_label
-        self._rule_labels = rule_labels
-
-    # --- Categories -------------------------------------------------------------------
-
-    async def available_categories(self) -> list[str]:
-        """Keyword rule labels + the user's own Gmail labels (not the internal ones)."""
-        internal = {self.trash_label.casefold(), self.review_label.casefold()}
-        seen: dict[str, str] = {}
-        for name in [*self._rule_labels(), *await self._labels.user_label_names()]:
-            if name.casefold() not in internal:
-                seen.setdefault(name.casefold(), name)
-        return sorted(seen.values(), key=str.casefold)
-
-    async def resolve_category(self, category: str | None) -> str | None:
-        """Canonical spelling of an available category; None if missing or unknown."""
-        if not category:
-            return None
-        wanted = category.strip().casefold()
-        return next(
-            (
-                name
-                for name in await self.available_categories()
-                if name.casefold() == wanted
-            ),
-            None,
-        )
-
-    # --- Changes ----------------------------------------------------------------------
-
-    @staticmethod
-    def label(name: str) -> LabelChange:
-        return LabelChange(add=frozenset({name}))
-
-    def trash(self) -> LabelChange:
-        return LabelChange(add=frozenset({self.trash_label}), remove=frozenset({INBOX}))
-
-    def review(self) -> LabelChange:
-        return LabelChange(add=frozenset({self.review_label}))
-
-    async def apply(self, gmail_id: str, *changes: LabelChange) -> LabelChange:
-        """Apply the merged changes in one call; missing user labels are created."""
-        change = LabelChange.merge(changes)
+    async def apply(self, gmail_id: str, plan: LabelPlan) -> LabelChange:
+        """Apply the planned change in one call; missing user labels are created."""
+        change = plan.change
         if not change:
             return change
         add = [
             label_id
             for name in sorted(change.add)
-            if (label_id := await self._labels.id_for(name, create=True)) is not None
+            if (label_id := await self.ensure_label(name)) is not None
         ]
         # A label that does not exist cannot be on the message: nothing to remove.
         remove = [
@@ -170,6 +221,58 @@ class GmailActions:
         ]
         await self._gmail.modify_labels(gmail_id, add=add, remove=remove)
         return change
+
+
+class GmailActions:
+    """Immediate triage actions on Gmail (plan + write), for agents acting directly.
+
+    Writes to Gmail: never used by dry-run triage. Callers validate categories
+    before labelling.
+    """
+
+    def __init__(
+        self,
+        gmail: LabelWriter,
+        *,
+        trash_label: str,
+        review_label: str,
+        rule_labels: Callable[[], Iterable[str]] = lambda: (),
+        labels: GmailLabels | None = None,
+    ) -> None:
+        labels = labels or GmailLabels(gmail)
+        self.trash_label = trash_label
+        self.review_label = review_label
+        self._categories = CategoryResolver(
+            labels, rule_labels=rule_labels, internal_labels=[trash_label, review_label]
+        )
+        self._planner = LabelPlanner(labels)
+        self._writer = GmailWriter(gmail, labels)
+
+    # --- Categories -------------------------------------------------------------------
+
+    async def available_categories(self) -> list[str]:
+        """Keyword rule labels + the user's own Gmail labels (not the internal ones)."""
+        return await self._categories.available()
+
+    async def resolve_category(self, category: str | None) -> str | None:
+        """Canonical spelling of an available category; None if missing or unknown."""
+        return await self._categories.resolve(category)
+
+    # --- Changes ----------------------------------------------------------------------
+
+    @staticmethod
+    def label(name: str) -> LabelChange:
+        return add_label(name)
+
+    def trash(self) -> LabelChange:
+        return pending_trash(self.trash_label)
+
+    def review(self) -> LabelChange:
+        return add_label(self.review_label)
+
+    async def apply(self, gmail_id: str, *changes: LabelChange) -> LabelChange:
+        """Apply the merged changes in one call; missing user labels are created."""
+        return await self._writer.apply(gmail_id, await self._planner.plan(*changes))
 
     # --- One action at a time (agent tools) -----------------------------------------------
 

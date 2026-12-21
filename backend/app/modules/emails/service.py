@@ -3,7 +3,7 @@ from collections.abc import Iterable, Sequence
 
 from sqlalchemy.exc import IntegrityError
 
-from app.integrations.gmail.client import GmailClient
+from app.integrations.gmail.client import GmailClient, GmailReader
 from app.modules.emails.exceptions import EmailAlreadyExists, EmailNotFound
 from app.modules.emails.models import Email, EmailPart
 from app.modules.emails.repository import EmailRepository, GmailCategory
@@ -14,6 +14,11 @@ CATEGORY_PREFIX = "CATEGORY_"
 SUMMARY_HEADERS = ("From", "To", "Cc", "Subject", "Date", "Message-ID")
 # Maximum concurrent Gmail requests when fetching the details of a listing.
 GMAIL_CONCURRENCY = 10
+
+
+async def read_gmail_message(gmail: GmailReader, gmail_id: str) -> EmailCreate:
+    """Full Gmail message (with parts) as EmailCreate. Only reads Gmail."""
+    return EmailCreate.from_gmail(await gmail.get_message(gmail_id, format="full"))
 
 
 class EmailService:
@@ -56,7 +61,7 @@ class EmailService:
 
     async def read_gmail_message(self, gmail_id: str) -> EmailCreate:
         """Full Gmail message (with parts), without storing it."""
-        return EmailCreate.from_gmail(await self._gmail.get_message(gmail_id, format="full"))
+        return await read_gmail_message(self._gmail, gmail_id)
 
     async def trash_gmail_message(self, gmail_id: str) -> None:
         """Move the message to Gmail trash and mirror its labels on the local copy."""

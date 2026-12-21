@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     # Each agent classification is a Claude Code subprocess: keep it low.
     email_triage_concurrency: int = 3
     email_triage_max_turns: int = 8
+    # false (default): every triage run is a dry run, whatever the request asks:
+    # results are stored with the changes they WOULD make and Gmail is only read.
+    # true: runs apply their changes in Gmail unless the request asks for dry_run.
+    email_triage_apply_keyword_actions: bool = False
 
     @field_validator("cors_origins")
     @classmethod

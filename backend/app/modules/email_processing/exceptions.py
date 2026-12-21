@@ -32,3 +32,51 @@ class KeywordProposalAlreadyResolved(ConflictError):
     def __init__(self, proposal_id: str, status: str) -> None:
         super().__init__(f"Keyword proposal {proposal_id!r} is already {status}")
         self.proposal_id = proposal_id
+
+
+# --- Keyword rule groups ---------------------------------------------------------------
+
+
+class KeywordGroupNotFound(NotFoundError):
+    def __init__(self, group_id: int | str) -> None:
+        super().__init__(f"Keyword rule group {group_id!r} not found")
+        self.group_id = group_id
+
+
+class KeywordNotFound(NotFoundError):
+    def __init__(self, group_id: int, keyword_id: int) -> None:
+        super().__init__(f"Keyword {keyword_id} not found in group {group_id}")
+        self.group_id = group_id
+        self.keyword_id = keyword_id
+
+
+class KeywordGroupLabelConflict(ConflictError):
+    """Another group already has this label (compared ignoring case, as Gmail does)."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(f"A keyword rule group with label {label!r} already exists")
+        self.label = label
+
+
+class DuplicateKeyword(ConflictError):
+    """The group already has this keyword (compared ignoring case and accents)."""
+
+    def __init__(self, group_id: int | None) -> None:
+        super().__init__(
+            f"Keyword rule group {group_id} already has one of these keywords "
+            "(keywords are compared ignoring case, accents and extra spaces)"
+        )
+        self.group_id = group_id
+
+
+class InvalidKeywordGroup(DomainError):
+    """The group would break a rule (reserved label, active without keywords...)."""
+
+
+# --- Triage results --------------------------------------------------------------------
+
+
+class TriageResultNotFound(NotFoundError):
+    def __init__(self, result_id: int) -> None:
+        super().__init__(f"Triage result {result_id} not found")
+        self.result_id = result_id

@@ -6,19 +6,22 @@ host when running outside Docker). The database is created if missing and the sc
 is recreated at startup.
 """
 
+import base64
 import os
 import socket
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.deps import get_session_factory
-from app.api.main import app
-from app.core.config import settings
+from app.api.main import app, create_app
+from app.core.config import Settings, get_settings, settings
 from app.db.base import Base
 from app.db.session import create_engine_and_session_factory
 from app.integrations.gmail.client import GmailMessageRef
@@ -29,12 +32,28 @@ from app.integrations.gmail.exceptions import GmailMessageNotFound
 class FakeGmailClient:
     """In-memory stand-in for GmailClient: tests never call Google."""
 
+    WRITES = frozenset({"trash", "create_label", "modify_labels"})
+
     def __init__(self) -> None:
         self.messages: dict[str, dict[str, Any]] = {}  # ordered: the first one is the most recent
         self.calls: list[tuple[str, Any]] = []
+        self.labels: list[dict[str, Any]] = [
+            {"id": name, "name": name, "type": "system"}
+            for name in ("INBOX", "UNREAD", "SPAM")
+        ]
+
+    @property
+    def writes(self) -> list[tuple[str, Any]]:
+        return [call for call in self.calls if call[0] in self.WRITES]
 
     def add_message(
-        self, gmail_id: str, *, subject: str = "Subject", labels: Iterable[str] = ("INBOX",)
+        self,
+        gmail_id: str,
+        *,
+        subject: str = "Subject",
+        labels: Iterable[str] = ("INBOX",),
+        body: str = "hello",
+        sender: str = "Sender <sender@example.com>",
     ) -> dict[str, Any]:
         message = {
             "id": gmail_id,
@@ -44,11 +63,21 @@ class FakeGmailClient:
             "payload": {
                 "mimeType": "multipart/alternative",
                 "headers": [
-                    {"name": "From", "value": "Sender <sender@example.com>"},
+                    {"name": "From", "value": sender},
                     {"name": "Subject", "value": subject},
                     {"name": "Date", "value": "Fri, 11 Dec 2026 08:08:37 +0000"},
                 ],
-                "parts": [{"mimeType": "text/plain", "body": {"size": 5, "data": "aGVsbG8"}}],
+                "parts": [
+                    {
+                        "mimeType": "text/plain",
+                        "body": {
+                            "size": len(body),
+                            "data": base64.urlsafe_b64encode(body.encode())
+                            .decode()
+                            .rstrip("="),
+                        },
+                    }
+                ],
             },
         }
         self.messages[gmail_id] = message
@@ -73,6 +102,27 @@ class FakeGmailClient:
             payload = {k: v for k, v in message["payload"].items() if k != "parts"}
             return {**message, "payload": payload}
         return message
+
+    async def list_labels(self) -> list[dict[str, Any]]:
+        self.calls.append(("list_labels", None))
+        return list(self.labels)
+
+    async def create_label(self, name: str) -> dict[str, Any]:
+        self.calls.append(("create_label", name))
+        label = {"id": f"Label_{len(self.labels)}", "name": name, "type": "user"}
+        self.labels.append(label)
+        return label
+
+    async def modify_labels(
+        self, message_id: str, *, add: Iterable[str] = (), remove: Iterable[str] = ()
+    ) -> dict[str, Any]:
+        add, remove = list(add), list(remove)
+        self.calls.append(
+            ("modify_labels", {"id": message_id, "add": add, "remove": remove})
+        )
+        message = self.messages[message_id]
+        message["labelIds"] = [x for x in message["labelIds"] if x not in remove] + add
+        return {"id": message_id, "labelIds": message["labelIds"]}
 
     async def trash(self, message_id: str) -> dict[str, Any]:
         self.calls.append(("trash", message_id))
@@ -166,3 +216,36 @@ async def client(
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
     app.dependency_overrides.clear()
+
+
+ClientFactory = Callable[..., Any]
+
+
+@pytest.fixture
+def make_client(
+    session_factory: async_sessionmaker[AsyncSession], gmail: FakeGmailClient
+) -> ClientFactory:
+    """Client for an app built with create_app(config), e.g. another APP_ENV,
+    or for the shared app with other settings (apply_keyword_actions...)."""
+
+    @asynccontextmanager
+    async def factory(
+        config: Settings | None = None, *, application: FastAPI | None = None
+    ) -> AsyncIterator[AsyncClient]:
+        target = application or create_app(config or settings)
+        target.dependency_overrides[get_session_factory] = lambda: session_factory
+        target.dependency_overrides[get_gmail_client] = lambda: gmail
+        if config is not None:
+            target.dependency_overrides[get_settings] = lambda: config
+        try:
+            transport = ASGITransport(app=target)
+            async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                yield ac
+        finally:
+            target.dependency_overrides.clear()
+
+    return factory
+
+
+def with_settings(**values: Any) -> Settings:
+    return settings.model_copy(update=values)

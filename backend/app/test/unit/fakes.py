@@ -1,15 +1,36 @@
 """Fakes shared by the email triage and logging unit tests."""
 
 import base64
+from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+from datetime import UTC, datetime
 from typing import Any, cast
 
-from app.modules.email_processing.actions import GmailActions
+from app.integrations.gmail.client import GmailClient, GmailMessageRef, ReadOnlyGmail
+from app.modules.email_processing.actions import (
+    CategoryResolver,
+    GmailLabels,
+    GmailWriter,
+    LabelPlanner,
+)
 from app.modules.email_processing.agent import EmailClassificationAgent
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
-from app.modules.email_processing.rules.store import KeywordRuleStore
+from app.modules.email_processing.models import TriageResult
+from app.modules.email_processing.repository import (
+    APPLIED_STATUSES,
+    KeywordRuleRepository,
+    TriageResultRepository,
+)
+from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.schemas import DecisionSource, TriageDecision
 from app.modules.email_processing.service import EmailProcessingService
-from app.modules.email_processing.triage import EmailTriagePipeline, TriageExecutor
+from app.modules.email_processing.triage import (
+    DryRunApplier,
+    EmailTriagePipeline,
+    GmailPlanApplier,
+    PlanApplier,
+    TriageExecutor,
+    TriagePlanner,
+)
 from app.modules.emails.schemas import EmailCreate, EmailPartCreate
 
 TRASH = "Assistant/Trash"
@@ -21,20 +42,66 @@ def b64url(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
 
+def gmail_message(
+    gmail_id: str, subject: str, body: str, labels: Iterable[str] = ("INBOX", "UNREAD")
+) -> dict[str, Any]:
+    return {
+        "id": gmail_id,
+        "threadId": "t-" + gmail_id,
+        "labelIds": list(labels),
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "Tienda <hola@tienda.test>"},
+                {"name": "Subject", "value": subject},
+            ],
+            "body": {"data": b64url(body)},
+        },
+    }
+
+
 class FakeGmail:
-    """In-memory mailbox: labels by id and the modify calls received."""
+    """In-memory mailbox: labels by id, messages, and the writes received."""
 
     def __init__(self, messages: dict[str, dict[str, Any]] | None = None) -> None:
         self.labels: list[dict[str, Any]] = [
             {"id": name, "name": name, "type": "system"}
             for name in ("INBOX", "UNREAD", "SPAM", "TRASH")
         ] + [{"id": "Label_1", "name": "Newsletters", "type": "user"}]
+        # Insertion order = newest first, as Gmail lists them.
         self.messages = messages or {}
         self.modified: list[tuple[str, list[str], list[str]]] = []
         self.created: list[str] = []
+        self.reads: list[str] = []
+
+    def add(self, gmail_id: str, subject: str, body: str = "") -> None:
+        self.messages[gmail_id] = gmail_message(gmail_id, subject, body)
+
+    # --- Reads ------------------------------------------------------------------------
 
     async def list_labels(self) -> list[dict[str, Any]]:
         return list(self.labels)
+
+    async def iter_messages(
+        self,
+        *,
+        query: str | None = None,
+        label_ids: Iterable[str] = (),
+        limit: int | None = None,
+        page_size: int = 100,
+    ) -> AsyncIterator[GmailMessageRef]:
+        wanted = set(label_ids)
+        matching = [m for m in self.messages.values() if wanted <= set(m["labelIds"])]
+        for message in matching[:limit]:
+            self.reads.append(message["id"])
+            yield GmailMessageRef.model_validate(message)
+
+    async def get_message(
+        self, gmail_id: str, *, format: str = "full", metadata_headers: Any = ()
+    ) -> dict[str, Any]:
+        return self.messages[gmail_id]
+
+    # --- Writes -----------------------------------------------------------------------
 
     async def create_label(self, name: str) -> dict[str, Any]:
         label = {"id": f"Label_{len(self.labels)}", "name": name, "type": "user"}
@@ -48,10 +115,8 @@ class FakeGmail:
         self.modified.append((gmail_id, list(add), list(remove)))
         return {}
 
-    async def get_message(
-        self, gmail_id: str, *, format: str = "full"
-    ) -> dict[str, Any]:
-        return self.messages[gmail_id]
+    async def trash(self, gmail_id: str) -> dict[str, Any]:
+        raise AssertionError("triage never uses Gmail's trash")
 
     def name_of(self, label_id: str) -> str:
         return next(label["name"] for label in self.labels if label["id"] == label_id)
@@ -59,6 +124,32 @@ class FakeGmail:
     def last_change(self) -> tuple[set[str], set[str]]:
         _, add, remove = self.modified[-1]
         return {self.name_of(i) for i in add}, {self.name_of(i) for i in remove}
+
+
+class WriteForbiddenGmail(FakeGmail):
+    """Fails on ANY write: proves that dry runs and planning only read."""
+
+    def __init__(self, messages: dict[str, dict[str, Any]] | None = None) -> None:
+        super().__init__(messages)
+        self.write_attempts: list[str] = []
+
+    def _forbidden(self, method: str) -> AssertionError:
+        self.write_attempts.append(method)
+        return AssertionError(f"Gmail write attempted: {method}")
+
+    async def create_label(self, name: str) -> dict[str, Any]:
+        raise self._forbidden("create_label")
+
+    async def modify_labels(
+        self, gmail_id: str, *, add: Any = (), remove: Any = ()
+    ) -> dict[str, Any]:
+        raise self._forbidden("modify_labels")
+
+    async def trash(self, gmail_id: str) -> dict[str, Any]:
+        raise self._forbidden("trash")
+
+    async def archive(self, gmail_id: str) -> dict[str, Any]:
+        raise self._forbidden("archive")
 
 
 class FakeAgent:
@@ -71,6 +162,48 @@ class FakeAgent:
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+
+class FakeRuleRepository:
+    """KeywordRuleRepository.list_active_rules over a mutable list of rules."""
+
+    def __init__(self, rules: Iterable[KeywordRule]) -> None:
+        self.rules = list(rules)
+        self.loads = 0
+
+    async def list_active_rules(self) -> tuple[KeywordRule, ...]:
+        self.loads += 1
+        return tuple(self.rules)
+
+
+class FakeResultRepository:
+    """TriageResultRepository in memory (only what TriageService uses)."""
+
+    def __init__(self) -> None:
+        self.rows: list[TriageResult] = []
+
+    async def add(self, result: TriageResult) -> TriageResult:
+        result.id = len(self.rows) + 1
+        result.created_at = result.updated_at = datetime.now(UTC)
+        self.rows.append(result)
+        return result
+
+    async def applied_gmail_ids(self, gmail_ids: Collection[str]) -> set[str]:
+        return {
+            row.gmail_id
+            for row in self.rows
+            if row.gmail_id in gmail_ids
+            and not row.dry_run
+            and row.status in {status.value for status in APPLIED_STATUSES}
+        }
+
+
+def as_rule_repository(repo: FakeRuleRepository) -> KeywordRuleRepository:
+    return cast(KeywordRuleRepository, repo)
+
+
+def as_result_repository(repo: FakeResultRepository) -> TriageResultRepository:
+    return cast(TriageResultRepository, repo)
 
 
 def decision(**kwargs: Any) -> TriageDecision:
@@ -87,11 +220,43 @@ def email(gmail_id: str, subject: str, body: str) -> EmailCreate:
     )
 
 
+def triage_executor(
+    gmail: FakeGmail,
+    rules: Sequence[KeywordRule],
+    *,
+    dry_run: bool = False,
+    min_confidence: float = 0.7,
+) -> TriageExecutor:
+    """Wired like build_triage_pipeline, on a fake mailbox."""
+    labels = GmailLabels(ReadOnlyGmail(cast(GmailClient, gmail)))
+    planner = TriagePlanner(
+        categories=CategoryResolver(
+            labels,
+            rule_labels=lambda: [rule.label for rule in rules],
+            internal_labels=[TRASH, REVIEW],
+        ),
+        labels=LabelPlanner(labels),
+        trash_label=TRASH,
+        review_label=REVIEW,
+        min_confidence=min_confidence,
+    )
+    applier: PlanApplier = (
+        DryRunApplier()
+        if dry_run
+        else GmailPlanApplier(GmailWriter(cast(GmailClient, gmail), labels))
+    )
+    return TriageExecutor(planner, applier)
+
+
 def pipeline(
-    agent: FakeAgent, actions: GmailActions, rule_store: KeywordRuleStore
+    agent: FakeAgent | None,
+    gmail: FakeGmail,
+    rules: Sequence[KeywordRule],
+    *,
+    dry_run: bool = False,
 ) -> EmailTriagePipeline:
     return EmailTriagePipeline(
-        processing=EmailProcessingService([KeywordClassifier(rule_store)]),
-        agent=cast(EmailClassificationAgent, agent),
-        executor=TriageExecutor(actions, min_confidence=0.7),
+        processing=EmailProcessingService([KeywordClassifier(rules)]),
+        agent=cast(EmailClassificationAgent, agent) if agent else None,
+        executor=triage_executor(gmail, rules, dry_run=dry_run),
     )

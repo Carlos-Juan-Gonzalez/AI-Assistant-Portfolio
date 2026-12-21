@@ -1,0 +1,69 @@
+"""Launch one keyword-only triage run by hand.
+
+    uv run python -m app.worker.run_triage --limit 20
+    uv run python -m app.worker.run_triage --query "newer_than:7d" --label INBOX
+    uv run python -m app.worker.run_triage --apply      # real run, only if
+                                                       # EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=true
+    uv run python -m app.worker.run_triage --reprocess  # include emails already applied
+
+Dry run by default. The summary and one event per result are logged (channel
+worker); review the results with GET /api/v1/triage/results or /dev/triage.
+"""
+
+import argparse
+import asyncio
+
+from app.core.logging import get_logger, setup_logging
+from app.worker.jobs import run_email_triage
+
+log = get_logger(__name__)
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Keyword-only email triage run.")
+    parser.add_argument(
+        "--limit", type=int, default=20, help="maximum number of emails to PROCESS"
+    )
+    parser.add_argument("--query", default=None, help="Gmail search syntax")
+    parser.add_argument(
+        "--label",
+        dest="labels",
+        action="append",
+        default=None,
+        help="Gmail label id (repeatable; default INBOX)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="request a real run (still a dry run while "
+        "EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false)",
+    )
+    parser.add_argument(
+        "--reprocess", action="store_true", help="also process emails already applied"
+    )
+    args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("--limit must be at least 1")
+    return args
+
+
+async def _main(args: argparse.Namespace) -> None:
+    report = await run_email_triage(
+        limit=args.limit,
+        query=args.query,
+        labels=args.labels or ["INBOX"],
+        dry_run=not args.apply,
+        reprocess=args.reprocess,
+    )
+    log.info(
+        "worker.triage.finished",
+        batch_id=report.batch_id,
+        dry_run=report.dry_run,
+        dry_run_forced=report.dry_run_forced,
+        **report.summary.model_dump(),
+    )
+
+
+if __name__ == "__main__":
+    setup_logging(log_dir=None)
+    asyncio.run(_main(_parse_args()))
