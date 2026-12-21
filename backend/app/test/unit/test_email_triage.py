@@ -9,37 +9,23 @@ from app.modules.email_processing.actions import GmailActions, LabelChange
 from app.modules.email_processing.agent import _parse
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
 from app.modules.email_processing.exceptions import AgentClassificationError
-from app.modules.email_processing.rules.store import KeywordRuleStore
+from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.schemas import DecisionSource, TriageAction
 from app.modules.email_processing.service import EmailProcessingService
-from app.modules.email_processing.triage import TriageExecutor
 from app.modules.email_processing.triage_tools import build_triage_tools
 from app.test.unit.fakes import (
     REVIEW,
     TRASH,
     FakeAgent,
     FakeGmail,
-    b64url,
     decision,
     email,
+    gmail_message,
     pipeline,
+    triage_executor,
 )
 
-
-def gmail_message(gmail_id: str, subject: str, body: str) -> dict[str, Any]:
-    return {
-        "id": gmail_id,
-        "threadId": "t-" + gmail_id,
-        "labelIds": ["INBOX", "UNREAD"],
-        "payload": {
-            "mimeType": "text/plain",
-            "headers": [
-                {"name": "From", "value": "Tienda <hola@tienda.test>"},
-                {"name": "Subject", "value": subject},
-            ],
-            "body": {"data": b64url(body)},
-        },
-    }
+Rules = tuple[KeywordRule, ...]
 
 
 # --- GmailActions ---------------------------------------------------------------------
@@ -78,9 +64,9 @@ async def test_move_to_trash_uses_pending_label_not_gmail_trash(
 
 
 async def test_executor_applies_everything_in_one_call(
-    gmail: FakeGmail, actions: GmailActions
+    gmail: FakeGmail, rules: Rules
 ) -> None:
-    executor = TriageExecutor(actions, min_confidence=0.7)
+    executor = triage_executor(gmail, rules)
     outcome = await executor.execute(
         "m1",
         decision(
@@ -93,10 +79,8 @@ async def test_executor_applies_everything_in_one_call(
     assert outcome.added_labels == ["Newsletters"]
 
 
-async def test_executor_spam_without_category(
-    gmail: FakeGmail, actions: GmailActions
-) -> None:
-    executor = TriageExecutor(actions, min_confidence=0.7)
+async def test_executor_spam_without_category(gmail: FakeGmail, rules: Rules) -> None:
+    executor = triage_executor(gmail, rules)
     await executor.execute("m1", decision(category=None, action=TriageAction.SPAM))
     assert gmail.last_change() == ({"SPAM"}, {"INBOX"})
 
@@ -110,9 +94,9 @@ async def test_executor_spam_without_category(
     ],
 )
 async def test_executor_sends_doubtful_decisions_to_review(
-    gmail: FakeGmail, actions: GmailActions, bad: dict[str, Any]
+    gmail: FakeGmail, rules: Rules, bad: dict[str, Any]
 ) -> None:
-    executor = TriageExecutor(actions, min_confidence=0.7)
+    executor = triage_executor(gmail, rules)
     outcome = await executor.execute("m1", decision(**bad))
     assert gmail.last_change() == ({REVIEW}, set())
     assert outcome.needs_review and outcome.error
@@ -167,13 +151,13 @@ def test_parse_rejects_missing_or_invalid_output(result: ResultMessage | None) -
 
 
 async def test_read_tools_are_scoped_and_hide_actions(
-    gmail: FakeGmail, actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
     gmail.messages["m1"] = gmail_message("m1", "Hola", "Te escribo por lo del viernes")
     tools = build_triage_tools(
         gmail=cast(GmailClient, gmail),
         actions=actions,
-        processing=EmailProcessingService([KeywordClassifier(rule_store)]),
+        processing=EmailProcessingService([KeywordClassifier(rules)]),
         scope={"m1"},
     )
     by_name = {t.name: t for t in tools}
@@ -194,12 +178,12 @@ async def test_read_tools_are_scoped_and_hide_actions(
 
 
 async def test_action_tools_validate_labels(
-    gmail: FakeGmail, actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
     tools = build_triage_tools(
         gmail=cast(GmailClient, gmail),
         actions=actions,
-        processing=EmailProcessingService([KeywordClassifier(rule_store)]),
+        processing=EmailProcessingService([KeywordClassifier(rules)]),
         include_actions=True,
     )
     by_name = {t.name: t for t in tools}
@@ -218,10 +202,10 @@ async def test_action_tools_validate_labels(
 
 
 async def test_keyword_match_skips_the_agent(
-    gmail: FakeGmail, actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
     agent = FakeAgent(RuntimeError("must not be called"))
-    outcome = await pipeline(agent, actions, rule_store).triage(
+    outcome = await pipeline(agent, gmail, rules).triage(
         email("m1", "Tu factura de diciembre", ""), user_id="u1"
     )
     assert agent.calls == []
@@ -230,10 +214,10 @@ async def test_keyword_match_skips_the_agent(
 
 
 async def test_unmatched_email_goes_to_the_agent(
-    gmail: FakeGmail, actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
     agent = FakeAgent(decision(category=None, action=TriageAction.TRASH))
-    outcome = await pipeline(agent, actions, rule_store).triage(
+    outcome = await pipeline(agent, gmail, rules).triage(
         email("m1", "Última oportunidad", "50% solo hoy"), user_id="u1"
     )
     assert agent.calls == ["m1"]
@@ -242,10 +226,10 @@ async def test_unmatched_email_goes_to_the_agent(
 
 
 async def test_agent_failure_flags_for_review_and_batch_continues(
-    gmail: FakeGmail, actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
     agent = FakeAgent(ClaudeAgentUnavailable("CLI not found"))
-    outcomes = await pipeline(agent, actions, rule_store).triage_many(
+    outcomes = await pipeline(agent, gmail, rules).triage_many(
         [email("m1", "Hola", "¿qué tal?"), email("m2", "Factura", "")], user_id="u1"
     )
     assert outcomes[0].needs_review and outcomes[0].error == "CLI not found"

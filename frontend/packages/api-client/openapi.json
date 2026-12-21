@@ -447,6 +447,598 @@
         }
       }
     },
+    "/api/v1/keyword-rules": {
+      "get": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "List Keyword Groups",
+        "operationId": "list_keyword_groups_api_v1_keyword_rules_get",
+        "parameters": [
+          {
+            "name": "active",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Active"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/KeywordGroupRead"
+                  },
+                  "title": "Response List Keyword Groups Api V1 Keyword Rules Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Create Keyword Group",
+        "operationId": "create_keyword_group_api_v1_keyword_rules_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeywordGroupCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeywordGroupRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keyword-rules/{group_id}": {
+      "get": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Get Keyword Group",
+        "operationId": "get_keyword_group_api_v1_keyword_rules__group_id__get",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeywordGroupRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Update Keyword Group",
+        "operationId": "update_keyword_group_api_v1_keyword_rules__group_id__patch",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeywordGroupUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeywordGroupRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Delete Keyword Group",
+        "operationId": "delete_keyword_group_api_v1_keyword_rules__group_id__delete",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keyword-rules/{group_id}/keywords": {
+      "post": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Add Keywords",
+        "description": "All or nothing: a keyword already in the group (ignoring case and accents) -> 409.",
+        "operationId": "add_keywords_api_v1_keyword_rules__group_id__keywords_post",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeywordsAdd"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeywordGroupRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}": {
+      "delete": {
+        "tags": [
+          "keyword-rules"
+        ],
+        "summary": "Remove Keyword",
+        "description": "Removing the last keyword leaves the group empty and inactive.",
+        "operationId": "remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "keyword_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Keyword Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeywordGroupRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/run": {
+      "post": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "Run Triage",
+        "description": "Keyword-only triage over Gmail messages.\n\nDry run unless `dry_run=false` AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is\ntrue; `dry_run_forced` tells when a real run was refused by the setting.",
+        "operationId": "run_triage_api_v1_triage_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriageRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageRunReport"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/results": {
+      "get": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "List Triage Results",
+        "operationId": "list_triage_results_api_v1_triage_results_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TriageStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionSource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dry Run"
+            }
+          },
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "gmail_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Gmail Id"
+            }
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date From"
+            }
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date To"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageResultPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/results/{result_id}": {
+      "get": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "Get Triage Result",
+        "operationId": "get_triage_result_api_v1_triage_results__result_id__get",
+        "parameters": [
+          {
+            "name": "result_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Result Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageResultRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": [
@@ -500,6 +1092,15 @@
   },
   "components": {
     "schemas": {
+      "DecisionSource": {
+        "type": "string",
+        "enum": [
+          "keyword",
+          "agent",
+          "none"
+        ],
+        "title": "DecisionSource"
+      },
       "EmailBase": {
         "properties": {
           "gmail_id": {
@@ -728,6 +1329,15 @@
         ],
         "title": "EmailCreate"
       },
+      "EmailField": {
+        "type": "string",
+        "enum": [
+          "subject",
+          "body"
+        ],
+        "title": "EmailField",
+        "description": "Parts of an email that classifiers can inspect."
+      },
       "EmailPartCreate": {
         "properties": {
           "mime_type": {
@@ -934,6 +1544,640 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "KeywordGroupCreate": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "maxLength": 225,
+            "title": "Label"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/EmailField"
+            },
+            "type": "array",
+            "title": "Fields",
+            "default": [
+              "subject",
+              "body"
+            ]
+          },
+          "min_matches": {
+            "type": "integer",
+            "minimum": 1,
+            "title": "Min Matches",
+            "default": 1
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active",
+            "default": true
+          },
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Keywords",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "label"
+        ],
+        "title": "KeywordGroupCreate",
+        "description": "A new group. Without keywords it must be created inactive."
+      },
+      "KeywordGroupRead": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/EmailField"
+            },
+            "type": "array",
+            "title": "Fields"
+          },
+          "min_matches": {
+            "type": "integer",
+            "title": "Min Matches"
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          },
+          "keywords": {
+            "items": {
+              "$ref": "#/components/schemas/KeywordRead"
+            },
+            "type": "array",
+            "title": "Keywords"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "fields",
+          "min_matches",
+          "is_active",
+          "keywords",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "KeywordGroupRead"
+      },
+      "KeywordGroupUpdate": {
+        "properties": {
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 225
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EmailField"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fields"
+          },
+          "min_matches": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Matches"
+          },
+          "is_active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Active"
+          }
+        },
+        "type": "object",
+        "title": "KeywordGroupUpdate",
+        "description": "Partial update: only the fields sent are changed."
+      },
+      "KeywordMatch": {
+        "properties": {
+          "keyword": {
+            "type": "string",
+            "title": "Keyword"
+          },
+          "field": {
+            "$ref": "#/components/schemas/EmailField"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "keyword",
+          "field",
+          "count"
+        ],
+        "title": "KeywordMatch"
+      },
+      "KeywordRead": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "keyword": {
+            "type": "string",
+            "title": "Keyword"
+          },
+          "normalized_keyword": {
+            "type": "string",
+            "title": "Normalized Keyword"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "keyword",
+          "normalized_keyword",
+          "created_at"
+        ],
+        "title": "KeywordRead"
+      },
+      "KeywordsAdd": {
+        "properties": {
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Keywords"
+          }
+        },
+        "type": "object",
+        "required": [
+          "keywords"
+        ],
+        "title": "KeywordsAdd"
+      },
+      "TriageAction": {
+        "type": "string",
+        "enum": [
+          "keep",
+          "archive",
+          "spam",
+          "trash"
+        ],
+        "title": "TriageAction",
+        "description": "Where the email ends up after being labelled."
+      },
+      "TriageResultPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TriageResultRead"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "offset",
+          "limit"
+        ],
+        "title": "TriageResultPage"
+      },
+      "TriageResultRead": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "gmail_id": {
+            "type": "string",
+            "title": "Gmail Id"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          },
+          "sender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          },
+          "email_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email Date"
+          },
+          "source": {
+            "$ref": "#/components/schemas/DecisionSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TriageStatus"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "rule_group_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Group Id"
+          },
+          "matched_keywords": {
+            "items": {
+              "$ref": "#/components/schemas/KeywordMatch"
+            },
+            "type": "array",
+            "title": "Matched Keywords"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriageAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mark_as_read": {
+            "type": "boolean",
+            "title": "Mark As Read"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "reasoning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning"
+          },
+          "added_labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Added Labels"
+          },
+          "removed_labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Removed Labels"
+          },
+          "labels_to_create": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Labels To Create"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "batch_id",
+          "run_id",
+          "gmail_id",
+          "thread_id",
+          "sender",
+          "subject",
+          "email_date",
+          "source",
+          "status",
+          "dry_run",
+          "category",
+          "rule_group_id",
+          "matched_keywords",
+          "score",
+          "action",
+          "mark_as_read",
+          "confidence",
+          "reasoning",
+          "added_labels",
+          "removed_labels",
+          "labels_to_create",
+          "error"
+        ],
+        "title": "TriageResultRead"
+      },
+      "TriageRunReport": {
+        "properties": {
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id"
+          },
+          "requested_dry_run": {
+            "type": "boolean",
+            "title": "Requested Dry Run"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run"
+          },
+          "dry_run_forced": {
+            "type": "boolean",
+            "title": "Dry Run Forced"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/TriageRunSummary"
+          },
+          "skipped_gmail_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skipped Gmail Ids",
+            "default": []
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/TriageResultRead"
+            },
+            "type": "array",
+            "title": "Results",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "requested_dry_run",
+          "dry_run",
+          "dry_run_forced",
+          "summary"
+        ],
+        "title": "TriageRunReport"
+      },
+      "TriageRunRequest": {
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Limit",
+            "description": "Maximum number of emails to PROCESS.",
+            "default": 20
+          },
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Query",
+            "description": "Gmail search syntax."
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Labels",
+            "default": [
+              "INBOX"
+            ]
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Only plan the changes. Forced while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false.",
+            "default": true
+          },
+          "reprocess": {
+            "type": "boolean",
+            "title": "Reprocess",
+            "description": "Also process emails already applied in Gmail.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "TriageRunRequest"
+      },
+      "TriageRunSummary": {
+        "properties": {
+          "examined": {
+            "type": "integer",
+            "title": "Examined",
+            "default": 0
+          },
+          "processed": {
+            "type": "integer",
+            "title": "Processed",
+            "default": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped",
+            "default": 0
+          },
+          "matched": {
+            "type": "integer",
+            "title": "Matched",
+            "default": 0
+          },
+          "no_match": {
+            "type": "integer",
+            "title": "No Match",
+            "default": 0
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "TriageRunSummary"
+      },
+      "TriageStatus": {
+        "type": "string",
+        "enum": [
+          "applied",
+          "dry_run",
+          "no_match",
+          "needs_review",
+          "failed"
+        ],
+        "title": "TriageStatus",
+        "description": "What happened to one email in one run (triage_results.status)."
       },
       "ValidationError": {
         "properties": {

@@ -5,12 +5,15 @@ inbox: it pulls messages through the Gmail API, stores them in PostgreSQL and
 exposes a REST API to list, categorise, archive and trash emails. The frontend
 is a monorepo for the web client (and, later, desktop and mobile clients).
 
-> **Status:** work in progress. The emails module, the Gmail integration, the
-> Claude Agent SDK connection and the email triage pipeline (keyword rules +
-> classification agent) are implemented and tested. The triage pipeline is not
-> wired to a route or worker yet; `auth` and the background `worker` are
-> placeholders. The web frontend has its structure (layout, theme, i18n,
-> routes, role preparation) but no content, chat or auth yet; see
+> **Status:** work in progress. The emails module, the Gmail integration and
+> the Claude Agent SDK connection are implemented and tested. **Keyword triage
+> can be run**: keyword rules live in PostgreSQL and are managed through the
+> API, runs are dry runs by default (Gmail is only read) and every result is
+> stored in a history you can query or review on a development page. The
+> classification agent exists but is **not connected** to the runs yet. `auth`
+> is a placeholder and the background `worker` only has the triage job (no
+> loop or scheduling). The web frontend has its structure (layout, theme,
+> i18n, routes, role preparation) but no content, chat or auth yet; see
 > [frontend/README.md](frontend/README.md).
 
 ## Tech stack
@@ -41,13 +44,14 @@ is a monorepo for the web client (and, later, desktop and mobile clients).
 │   │   │   └── gmail/            # OAuth token manager, async Gmail client (retries), authorize script
 │   │   ├── modules/
 │   │   │   ├── emails/           # models, schemas, repository, service, router
-│   │   │   ├── email_processing/ # plain text, keyword rules/classifier, triage agent, tools, Gmail actions
+│   │   │   ├── email_processing/ # keyword rules (DB) + classifier, triage plan/apply, run use case,
+│   │   │   │                     #   triage_results history, API routers, dev page, agent (not wired)
 │   │   │   └── auth/             # work in progress
-│   │   ├── worker/               # work in progress
+│   │   ├── worker/               # triage job (jobs.py) + manual command (run_triage.py); no loop yet
 │   │   ├── alembic/              # migrations
 │   │   └── test/
 │   │       ├── unit/             # no infrastructure: fakes for Gmail and the agent
-│   │       └── integration/      # real PostgreSQL (separate _test database)
+│   │       └── integration/      # real PostgreSQL (separate _test databases), migrations included
 │   ├── .env.example
 │   ├── docker-compose.yml        # API + PostgreSQL
 │   ├── Dockerfile
@@ -78,15 +82,52 @@ in `app/api/errors.py` (404, 409, 502).
 
 ### Email triage
 
-`app/modules/email_processing/triage.py` files incoming emails in three steps:
+`app/modules/email_processing/` files incoming emails. Today runs are
+**keyword-only**; the classification agent is built but not connected.
 
-1. **Keyword rules** classify what they can; the matching label is applied directly.
-2. The rest go to the **classification agent**, which reads the email through
-   read-only tools and returns a structured decision: category, action
-   (keep / archive / spam / trash), mark as read, confidence and reasoning.
-3. The decision is applied on Gmail in a single call. Low-confidence or invalid
-   decisions only get the `Assistant/Review` label; "trash" means the
-   `Assistant/Trash` label, so nothing is deleted without the user.
+1. **Keyword rules in PostgreSQL** (`keyword_rule_groups`,
+   `keyword_rule_keywords`), managed through `/api/v1/keyword-rules`. A group
+   has a label (unique ignoring case, like Gmail labels), the fields to search
+   (`subject`, `body`), a minimum number of distinct matches and an
+   active/inactive flag. Keywords keep the text as typed plus a normalized form
+   (lowercase, no accents, single spaces: the same function the classifier
+   uses); the database rejects the same normalized keyword twice in a group
+   (409). An empty group always stays inactive: removing its last keyword
+   deactivates it. The four original rules (`invoice`, `security`, `meeting`,
+   `shipping`) are seeded by the migration.
+2. **One snapshot per run.** A run loads the active rules once and classifies
+   every email with them; rule changes during a run apply to the next one.
+3. **Keyword-only mode.** The best-scoring rule's label is the decision (the
+   email stays in the inbox). No match → the email is recorded as `no_match`:
+   no agent, no review label, Gmail untouched.
+4. **Plan, then apply.** Every decision becomes a plan (labels to add and
+   remove, labels that would have to be created) computed by reading Gmail
+   only. Only real runs build the component that writes it to Gmail (one
+   `modify` call, creating missing labels).
+5. **Dry run by default.** While `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=false`
+   (the default) every run is a dry run, whatever the request says, and the
+   response says so (`dry_run_forced`). With it `true`, runs apply their
+   changes unless the request asks for `dry_run` (the API, the dev page and
+   the command default to a dry run). In a dry run the Gmail writer is never
+   built and everything gets a read-only Gmail adapter.
+6. **History (`triage_results`)**: one row per email and run, with the email
+   (id, thread, sender, subject, date), decision source (`keyword`, `agent`,
+   `none`), status (`applied`, `dry_run`, `no_match`, `needs_review`,
+   `failed`), group, matched keywords and score, action, confidence, reasoning,
+   the labels added/removed (or that would be, in a dry run), labels to create,
+   `batch_id`, `run_id` (agent runs, empty for now) and error.
+7. **Processed emails.** An email that already has a real `applied` (or
+   `needs_review`) result is skipped by later runs; dry runs and `no_match`
+   block nothing, so a test can be repeated after changing the rules.
+   `reprocess` includes them again. `limit` is the maximum number of emails
+   **processed**: skipped emails do not count, and references keep being read
+   until `limit` emails are processed or Gmail has no more.
+
+With the agent (not wired yet), unmatched emails go to the classification
+agent, which returns a structured decision (category, action keep / archive /
+spam / trash, mark as read, confidence, reasoning). Low-confidence or invalid
+decisions only get the `Assistant/Review` label; "trash" means the
+`Assistant/Trash` label, so nothing is deleted without the user.
 
 ## Getting started
 
@@ -221,12 +262,60 @@ All endpoints are under `/api/v1`. Full schema at `/docs`.
 | PATCH | `/api/v1/emails/{id}/category` | Change its Gmail category |
 | POST | `/api/v1/emails/{id}/archive` | Archive (remove `INBOX`) |
 | DELETE | `/api/v1/emails/{id}` | Delete a stored email |
+| GET | `/api/v1/keyword-rules` | List keyword groups with their keywords (`active`) |
+| POST | `/api/v1/keyword-rules` | Create a group (`label`, `fields`, `min_matches`, `is_active`, `keywords`) |
+| GET | `/api/v1/keyword-rules/{group_id}` | Get a group |
+| PATCH | `/api/v1/keyword-rules/{group_id}` | Edit label, fields, minimum matches or active flag |
+| DELETE | `/api/v1/keyword-rules/{group_id}` | Delete a group |
+| POST | `/api/v1/keyword-rules/{group_id}/keywords` | Add keywords (all or nothing; duplicates → 409) |
+| DELETE | `/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}` | Remove a keyword (the last one deactivates the group) |
+| POST | `/api/v1/triage/run` | Keyword-only triage run (`limit`, `query`, `labels`, `dry_run`, `reprocess`): summary + results |
+| GET | `/api/v1/triage/results` | Triage history (`status`, `source`, `category`, `dry_run`, `batch_id`, `gmail_id`, `date_from`, `date_to`, `offset`, `limit`) |
+| GET | `/api/v1/triage/results/{id}` | One triage result |
+
+Errors: 404 (missing group, keyword or result), 409 (duplicate label or
+keyword), 422 (invalid request), 400 (domain rule: reserved label, active
+group without enough keywords).
 
 Example:
 
 ```bash
 curl "http://localhost:8000/api/v1/emails/gmail/messages?limit=5&query=is:unread"
+
+# Dry triage run over the 20 latest inbox emails, then the results
+curl -X POST http://localhost:8000/api/v1/triage/run \
+     -H "Content-Type: application/json" -d '{"limit": 20}'
+curl "http://localhost:8000/api/v1/triage/results?status=dry_run&limit=20"
 ```
+
+The run summary counts: `examined` (references read from Gmail),
+`processed` (= `matched` + `no_match` + `failed`), `skipped` (already applied;
+not stored), `matched`, `no_match` and `failed`.
+
+### Triage: development page and command
+
+- **`GET /dev/triage`** (only with `APP_ENV=development`; the route does not
+  exist in other environments and is not in the OpenAPI schema): latest
+  results with basic filters (status, source, group, dry run, batch), a link
+  to each email in Gmail, the current keyword groups, and a button that
+  launches a **dry** run with a configurable number of emails. Email content
+  is escaped (untrusted input). Open <http://localhost:8000/dev/triage>.
+- **Command** (the job the future worker will reuse, `app/worker/jobs.py`):
+
+  ```bash
+  cd backend
+  uv run python -m app.worker.run_triage --limit 20                    # dry run
+  uv run python -m app.worker.run_triage --query "newer_than:7d" --label INBOX
+  uv run python -m app.worker.run_triage --reprocess                   # include applied emails
+  uv run python -m app.worker.run_triage --apply                       # real run, only if
+                                                                        # EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=true
+  docker compose exec api uv run --no-sync python -m app.worker.run_triage --limit 20
+  ```
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS` | `false` | `false`: every triage run is a dry run (Gmail only read). `true`: runs apply their changes unless they ask for `dry_run`. |
+| `APP_ENV` | `development` | The dev page exists only with `development`. |
 
 ## Development
 
@@ -249,15 +338,27 @@ that ties together its tool calls, result and the actions applied:
 ```bash
 docker compose logs -f api                       # everything
 grep '"run_id": "<id>"' ../logs/agents.jsonl     # one agent execution
+jq -c 'select(.run_id == "<id>")' ../logs/agents.jsonl                      # same, with jq
+jq -c 'select(.run_id == "<id>") | {timestamp, event, tool, status}' ../logs/agents.jsonl
 ```
+
+Triage runs log `triage.run.started` / `triage.run.finished` (with `batch_id`,
+dry or real mode and the totals) and `triage.result.saved` per email; rule
+changes log `keyword_rules.*`. Keyword-only runs have no agent, so they write
+nothing to `agents.jsonl` (`channel=app`; the command's own summary,
+`worker.triage.finished`, is `channel=worker`); once
+the agent is connected, the `run_id` stored in `triage_results` is the one to
+filter by.
 
 Secrets (tokens, API keys) are redacted and email bodies are never logged.
 
 ### Tests
 
 Integration tests need the database container running (`docker compose up -d db`).
-They use a separate database (`<POSTGRES_DB>_test`, created automatically) and
-never touch your real data; Gmail is replaced by an in-memory fake.
+They use separate databases (`<POSTGRES_DB>_test`, plus
+`<POSTGRES_DB>_migrations_test` where the Alembic migrations are run),
+created automatically, and never touch your real data; Gmail is replaced by
+an in-memory fake that records any write.
 
 New migration after changing models (on the host, with the `DATABASE_URL`
 override from [Running on the host](#running-on-the-host-optional)):

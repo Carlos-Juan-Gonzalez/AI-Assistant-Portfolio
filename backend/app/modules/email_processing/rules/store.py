@@ -1,35 +1,12 @@
-"""In-memory storage for keyword rules and change proposals.
+"""In-memory storage for keyword change proposals.
 
-PROVISIONAL: everything is lost on restart and is not shared between processes
-(API / worker). Swap these classes for DB repositories when the frontend exists;
-the service only uses the methods below.
+PROVISIONAL: proposals are lost on restart and are not shared between
+processes (API / worker). They stay here until the agent's proposal flow is
+picked up again; the rules themselves live in PostgreSQL
+(KeywordRuleRepository). The service only uses the methods below.
 """
 
-from collections.abc import Iterable
-
-from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.schemas import KeywordChangeProposal, ProposalStatus
-
-
-class KeywordRuleStore:
-    def __init__(self, rules: Iterable[KeywordRule] = ()) -> None:
-        self._rules = {rule.label: rule for rule in rules}
-        # Bumped on every write so classifiers know when to recompile.
-        self.version = 0
-
-    def list(self) -> list[KeywordRule]:
-        return list(self._rules.values())
-
-    def get(self, label: str) -> KeywordRule | None:
-        return self._rules.get(label)
-
-    def save(self, rule: KeywordRule) -> None:
-        self._rules[rule.label] = rule
-        self.version += 1
-
-    def delete(self, label: str) -> None:
-        if self._rules.pop(label, None) is not None:
-            self.version += 1
 
 
 class KeywordProposalStore:

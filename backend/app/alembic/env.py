@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.db.base import Base
 
 # Import models here so autogenerate can detect them.
+from app.modules.email_processing import models as email_processing_models  # noqa: F401
 from app.modules.emails import models as emails_models  # noqa: F401
 
 # this is the Alembic Config object, which provides
@@ -22,6 +23,10 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+
+# The migration tests pass their own database here (config.attributes);
+# otherwise DATABASE_URL from the settings.
+DATABASE_URL: str = config.attributes.get("database_url") or settings.database_url
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -41,7 +46,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = settings.database_url
+    url = DATABASE_URL
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -67,7 +72,7 @@ async def run_async_migrations() -> None:
     """
 
     connectable = create_async_engine(
-        settings.database_url,
+        DATABASE_URL,
         poolclass=pool.NullPool,
     )
 

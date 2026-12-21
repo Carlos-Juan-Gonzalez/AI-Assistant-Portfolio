@@ -26,8 +26,8 @@ from app.integrations.claude_agent.tracing import (
 )
 from app.integrations.gmail.client import GmailClient
 from app.integrations.gmail.exceptions import GmailApiError, GmailUnavailable
-from app.modules.email_processing.actions import GmailActions, GmailLabels
-from app.modules.email_processing.rules.store import KeywordRuleStore
+from app.modules.email_processing.actions import GmailLabels, GmailWriter
+from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.test.unit.fakes import FakeAgent, FakeGmail, decision, email, pipeline
 
 CONTEXT = [structlog.contextvars.merge_contextvars]
@@ -176,11 +176,11 @@ async def test_logged_tool_logs_calls_results_and_failures() -> None:
 
 
 async def test_agent_triage_is_traceable_by_run_id(
-    actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, rules: tuple[KeywordRule, ...]
 ) -> None:
     agent = FakeAgent(decision(category="invoice", confidence=0.9, reasoning="recibo"))
     with capture_logs(processors=CONTEXT) as logs:
-        await pipeline(agent, actions, rule_store).triage_many(
+        await pipeline(agent, gmail, rules).triage_many(
             [email("m1", "Hola", "nada que ver")], user_id="u1"
         )
 
@@ -201,11 +201,11 @@ async def test_agent_triage_is_traceable_by_run_id(
 
 
 async def test_agent_failure_logs_traceback_once_and_failed_status(
-    actions: GmailActions, rule_store: KeywordRuleStore
+    gmail: FakeGmail, rules: tuple[KeywordRule, ...]
 ) -> None:
     agent = FakeAgent(ClaudeAgentUnavailable("CLI not found"))
     with capture_logs(processors=CONTEXT) as logs:
-        await pipeline(agent, actions, rule_store).triage(
+        await pipeline(agent, gmail, rules).triage(
             email("m1", "Hola", "x"), user_id="u1"
         )
 
@@ -262,5 +262,5 @@ async def test_label_conflict_reloads_instead_of_failing() -> None:
         raise GmailApiError(409, "Label name exists or conflicts")
 
     fake.create_label = conflict  # type: ignore[method-assign]
-    labels = GmailLabels(cast(GmailClient, fake))
-    assert await labels.id_for("Assistant/Review", create=True) == "Label_X"
+    writer = GmailWriter(cast(GmailClient, fake), GmailLabels(cast(GmailClient, fake)))
+    assert await writer.ensure_label("Assistant/Review") == "Label_X"

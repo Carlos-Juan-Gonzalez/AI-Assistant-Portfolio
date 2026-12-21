@@ -2,34 +2,27 @@ import base64
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
-from app.modules.email_processing.classifiers.keyword import KeywordClassifier
+from app.modules.email_processing.classifiers.keyword import (
+    KeywordClassifier,
+    normalize_keyword,
+)
 from app.modules.email_processing.exceptions import (
     EmailDecodeError,
-    KeywordProposalAlreadyResolved,
-    KeywordProposalNotFound,
+    InvalidKeywordGroup,
 )
 from app.modules.email_processing.plain_text import (
     decode_base64,
     extract_body_text,
     html_to_text,
 )
-from app.modules.email_processing.rules.keyword_rules import KeywordRule
-from app.modules.email_processing.rules.store import (
-    KeywordProposalStore,
-    KeywordRuleStore,
+from app.modules.email_processing.rules.keyword_rules import (
+    KeywordRule,
+    check_group_state,
 )
-from app.modules.email_processing.schemas import (
-    EmailContent,
-    EmailField,
-    KeywordChangeRequest,
-    ProposalStatus,
-)
-from app.modules.email_processing.service import (
-    EmailProcessingService,
-    KeywordRulesService,
-)
-from app.modules.email_processing.tools import build_keyword_tools
+from app.modules.email_processing.schemas import EmailContent, EmailField
+from app.modules.email_processing.service import EmailProcessingService
 from app.modules.emails.schemas import EmailCreate, EmailPartCreate
 
 
@@ -225,97 +218,63 @@ def test_from_gmail_single_part_message() -> None:
     assert extract_body_text(parts) == "hola"
 
 
-# --- Keyword proposals ----------------------------------------------------------------
+# --- Normalization, snapshots and group invariants -----------------------------------
 
 
-@pytest.fixture
-def rules_service() -> KeywordRulesService:
-    rules = KeywordRuleStore(
-        [KeywordRule(label="invoice", keywords=["factura", "pago"])]
-    )
-    return KeywordRulesService(rules, KeywordProposalStore())
+@pytest.mark.parametrize(
+    ("typed", "normalized"),
+    [
+        ("Reunión", "reunion"),
+        ("  Código   de\tVerificación ", "codigo de verificacion"),
+        ("ENVÍO", "envio"),
+    ],
+)
+def test_normalize_keyword(typed: str, normalized: str) -> None:
+    assert normalize_keyword(typed) == normalized
 
 
-def test_proposal_is_not_applied_until_approved(
-    rules_service: KeywordRulesService,
+async def test_keywords_with_same_normalized_form_match_the_same() -> None:
+    content = EmailContent(gmail_id="1", subject="Tu codigo  de verificacion")
+    for keyword in ["Código de verificación", "codigo   DE verificacion"]:
+        classifier = KeywordClassifier(
+            [KeywordRule(label="security", keywords=[keyword])]
+        )
+        assert [r.label for r in await classifier.classify(content)] == ["security"]
+
+
+async def test_classifier_works_on_an_immutable_snapshot() -> None:
+    rules = [KeywordRule(id=7, label="invoice", keywords=["factura"])]
+    classifier = KeywordClassifier(rules)
+    rules.append(KeywordRule(label="meeting", keywords=["reunión"]))
+
+    content = EmailContent(gmail_id="1", subject="Factura y reunión")
+    results = await classifier.classify(content)
+    assert [r.label for r in results] == ["invoice"]
+    assert results[0].rule_id == 7
+    with pytest.raises(ValidationError):  # frozen
+        rules[0].keywords = ("otra",)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("is_active", "count", "min_matches", "ok"),
+    [
+        (False, 0, 1, True),  # empty groups may exist, inactive
+        (True, 0, 1, False),  # ... never active
+        (True, 1, 2, False),  # an active group must be able to match
+        (True, 2, 2, True),
+        (False, 1, 3, True),
+    ],
+)
+def test_group_invariants(
+    is_active: bool, count: int, min_matches: int, ok: bool
 ) -> None:
-    proposal = rules_service.propose(
-        KeywordChangeRequest(
-            label="invoice", add=["Recibo", "FACTURA"], remove=["pago"]
-        ),
-        proposed_by="agent:test",
-    )
+    def check() -> None:
+        check_group_state(
+            is_active=is_active, keyword_count=count, min_matches=min_matches
+        )
 
-    assert rules_service.list_rules()[0].keywords == ["factura", "pago"]
-    assert rules_service.list_proposals() == [proposal]
-
-    rule = rules_service.approve(proposal.id)
-
-    assert rule is not None and rule.keywords == ["factura", "Recibo"]
-    assert rules_service.list_proposals() == []
-    assert rules_service.get_proposal(proposal.id).status == ProposalStatus.APPROVED
-
-
-def test_reject_and_double_resolution(rules_service: KeywordRulesService) -> None:
-    proposal = rules_service.propose(
-        KeywordChangeRequest(label="invoice", add=["cobro"]), proposed_by="agent:test"
-    )
-    rules_service.reject(proposal.id)
-
-    assert rules_service.list_rules()[0].keywords == ["factura", "pago"]
-    with pytest.raises(KeywordProposalAlreadyResolved):
-        rules_service.approve(proposal.id)
-    with pytest.raises(KeywordProposalNotFound):
-        rules_service.approve("missing")
-
-
-def test_approve_creates_and_removes_rules(rules_service: KeywordRulesService) -> None:
-    new = rules_service.propose(
-        KeywordChangeRequest(label="travel", add=["vuelo"]), proposed_by="a"
-    )
-    empty = rules_service.propose(
-        KeywordChangeRequest(label="invoice", remove=["factura", "pago"]),
-        proposed_by="a",
-    )
-    rules_service.approve(new.id)
-    assert rules_service.approve(empty.id) is None
-
-    assert [r.label for r in rules_service.list_rules()] == ["travel"]
-
-
-async def test_classifier_sees_approved_changes(
-    rules_service: KeywordRulesService,
-) -> None:
-    store = KeywordRuleStore([KeywordRule(label="invoice", keywords=["factura"])])
-    service = KeywordRulesService(store, KeywordProposalStore())
-    classifier = KeywordClassifier(store)
-    content = EmailContent(gmail_id="1", subject="Tu recibo")
-
-    assert await classifier.classify(content) == []
-    service.approve(
-        service.propose(
-            KeywordChangeRequest(label="invoice", add=["recibo"]), proposed_by="a"
-        ).id
-    )
-    assert [r.label for r in await classifier.classify(content)] == ["invoice"]
-
-
-async def test_propose_tool_only_creates_a_proposal(
-    rules_service: KeywordRulesService,
-) -> None:
-    list_tool, propose_tool = build_keyword_tools(
-        rules_service, proposed_by="agent:test"
-    )
-
-    listed = await list_tool.handler({})
-    result = await propose_tool.handler(
-        {"label": "invoice", "add": ["cobro"], "reason": "x"}
-    )
-    invalid = await propose_tool.handler({"label": "invoice", "reason": "nada"})
-
-    assert "factura, pago" in listed["content"][0]["text"]
-    assert "pending user approval" in result["content"][0]["text"]
-    assert invalid["is_error"] is True
-    assert rules_service.list_rules()[0].keywords == ["factura", "pago"]
-    [proposal] = rules_service.list_proposals()
-    assert proposal.add == ["cobro"] and proposal.proposed_by == "agent:test"
+    if ok:
+        check()
+    else:
+        with pytest.raises(InvalidKeywordGroup):
+            check()

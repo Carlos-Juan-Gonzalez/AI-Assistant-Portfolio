@@ -394,3 +394,162 @@ Actualiza todas las dependencias (usa las versiones más recientes de la lista p
 ## 2026-12-18_12-17-43 — Design tokens en un paquete propio y commit
 
 Le he estado echando un vistazo a lo que estabas haciendo mientras lo hacías y todo bien. Me gustaría que los design tokens, al ser consumidos tanto por móvil como por web, no estén dentro de `packages/core` y los separes en su propio paquete, porque no quiero que al consumir los tokens de diseño se arrastren dependencias innecesarias. Sepáralos y haz el commit; yo haré el pull request.
+
+## 2026-12-21_17-37-12 — Triage por palabras clave: reglas en base de datos, modo de prueba e historial
+
+Vamos a cerrar la parte **programática** del filtrado de emails: que se pueda ejecutar de verdad, que las reglas de palabras clave sean configurables y persistentes, y que pueda revisar los resultados mientras desarrollo, **sin tocar Gmail por defecto**.
+
+Las piezas ya existen y están testeadas (`KeywordClassifier`, `EmailProcessingService`, `GmailActions`, `TriageExecutor`, `EmailTriagePipeline`)
+
+**Fuera de alcance:** el agente de clasificación (no se llama al agente en esta tarea), las propuestas de cambios de reglas hechas por el agente, el bucle periódico del worker y cualquier vista del frontend. No borres ni reescribas el código del agente: solo queda desconectado del flujo.
+
+No empieces a implementar nada hasta haber inspeccionado el módulo `email_processing`, el módulo `emails`, `core/config.py`, las migraciones existentes y los tests, y haberme propuesto el plan.
+
+### 1. Reglas de palabras clave en base de datos
+
+Hoy las reglas están en `DEFAULT_KEYWORD_RULES` y en `KeywordRuleStore` (memoria, provisional). Pásalas a PostgreSQL:
+
+- Tablas para los **grupos** (reglas) y sus **palabras clave**. Cada grupo tiene: etiqueta (única), campos donde buscar (`subject`, `body`), mínimo de coincidencias, un indicador de **activo/inactivo** (para desactivar un grupo sin borrarlo mientras pruebo) y marcas de tiempo.
+- Migración de Alembic que cree las tablas e **inserte las 4 reglas actuales** (`invoice`, `security`, `meeting`, `shipping`) como datos iniciales.
+
+#### Normalización de palabras clave
+
+- La normalización debe ser **consistente con la que usa `KeywordClassifier`** (reutiliza la misma función; no implementes una segunda).
+- Se conserva el **texto original** de cada palabra clave y se guarda además su **versión normalizada** para garantizar la unicidad en PostgreSQL.
+- La base de datos debe impedir duplicados dentro de un mismo grupo con una **restricción única sobre `(group_id, normalized_keyword)`**.
+- No introduzcas extensiones de PostgreSQL (p. ej. `unaccent`, `citext`) ni dependencias nuevas sin consultarlo antes.
+
+#### Consistencia de las ejecuciones
+
+- Cada ejecución de triage trabaja con una **instantánea inmutable de las reglas activas**, cargada al comenzar.
+- Los cambios en las reglas hechos durante una ejecución solo afectan a las ejecuciones siguientes.
+- `KeywordClassifier` se construye a partir de esa instantánea; elimina la dependencia del contador `version` en memoria.
+- `KeywordRulesService` sigue existiendo; las propuestas (`KeywordProposalStore`) pueden seguir en memoria, documentado como provisional, porque su flujo queda para cuando retome el agente. `approve()` debe seguir funcionando contra las reglas en base de datos.
+
+### 2. Gestión de grupos y palabras clave por API
+
+Crea los endpoints para gestionar mis propios grupos y palabras clave (p. ej. bajo `/api/v1/keyword-rules`):
+
+- Listar grupos (con sus palabras clave) y obtener uno.
+- Crear un grupo con sus palabras clave.
+- Editar un grupo: etiqueta, campos, mínimo de coincidencias, activo/inactivo.
+- Borrar un grupo.
+- Añadir y quitar palabras clave de un grupo.
+- Errores de dominio claros: grupo inexistente (404), etiqueta duplicada (409), validaciones (400/422). Si quitar palabras deja un grupo vacío, pregúntame qué prefieres antes de decidirlo.
+
+### 3. Ejecución del triage solo por palabras clave
+
+- Configura el pipeline en **modo solo palabras clave**: si ninguna regla coincide, el email queda registrado como **sin coincidencia** y no se llama al agente ni se le pone la etiqueta de revisión. Propón cómo hacerlo sin romper el pipeline completo (p. ej. un ajuste que desactive el agente).
+- **Origen de los emails:** los mensajes de Gmail (lectura), con parámetros de límite, consulta de búsqueda de Gmail y etiquetas (por defecto `INBOX`), reutilizando lo que ya ofrece el módulo `emails`/`GmailClient`.
+- **Emails ya procesados:** por defecto se saltan los que ya tienen un resultado aplicado de verdad en Gmail. Los resultados de pruebas no bloquean nada, para poder repetir una prueba tras cambiar las reglas. Añade una opción para reprocesar.
+- **Caso de uso independiente de quién lo llama** (p. ej. un servicio de triage con `run(limit, query, labels, dry_run, reprocess)`), usado por:
+  - un endpoint `POST /api/v1/triage/run` que devuelva un resumen (procesados, coincidencias, sin coincidencia, errores, saltados) y los resultados;
+  - un comando de consola para lanzarlo a mano (`python -m ...`), con la tarea en `worker/jobs.py` para que el worker la reutilice en el futuro. **No implementes el bucle ni la planificación del worker** (`worker/main.py` sigue como placeholder).
+
+### 4. Modo de prueba y aplicación en Gmail
+
+- **Por defecto no se toca Gmail.** En modo de prueba se clasifica y se guarda el resultado con los cambios que *se habrían* aplicado, pero **no se hace ninguna escritura en Gmail**: ni `modify`, ni creación de etiquetas, ni nada. Solo lecturas.
+- Añade un ajuste en `Settings` (p. ej. `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS`, `false` por defecto). Mientras sea `false`, **toda ejecución es de prueba**, aunque la petición pida lo contrario (y la respuesta lo indica). Cuando lo active, las ejecuciones aplicarán los cambios en Gmail, salvo que la petición pida `dry_run`.
+
+#### Protección del modo de prueba
+
+- **Separa explícitamente la planificación de las acciones de su ejecución**: primero se calcula un plan (etiquetas a añadir y quitar, etiquetas que habría que crear, acción) y después, solo en ejecuciones reales, un componente distinto lo ejecuta en Gmail.
+- La **planificación no produce efectos secundarios en Gmail**: solo puede leer.
+- **Ningún método que se ejecute durante `dry_run` puede escribir en Gmail**, incluidas la creación de etiquetas (hoy `GmailActions`/`resolve_category` pueden crearlas) y la modificación de categorías.
+- `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=false` impone el modo de prueba **independientemente de los parámetros recibidos**, y se decide en un único punto, al construir la ejecución.
+- La seguridad **no debe depender de comprobaciones de `dry_run` dispersas** en métodos individuales: en modo de prueba el componente que escribe en Gmail no debe estar disponible (p. ej. no se construye o se sustituye por uno que solo registra el plan).
+- Los tests deben demostrarlo con un fake de Gmail que falle ante cualquier escritura.
+
+- Añade la variable a `backend/.env.example` y al servicio de Docker si hace falta.
+
+### 5. Historial de resultados (`triage_results`)
+
+Tabla con una fila por email y ejecución (historial, no solo el último resultado), con al menos:
+
+- Datos del email: `gmail_id`, `thread_id`, remitente, asunto, fecha.
+- Origen de la decisión (`keyword`, `agent`, `none`) y estado (`applied`, `dry_run`, `no_match`, `needs_review`, `failed`, `skipped` o los que propongas).
+- Grupo/categoría, palabras clave que coincidieron y puntuación, acción, confianza y motivo.
+- Etiquetas añadidas y quitadas (o que se habrían añadido y quitado en modo de prueba).
+- Si fue de prueba, `batch_id`, `run_id` (vacío cuando no hay agente; queda preparado para él), error y fecha.
+- Índices para consultar por `gmail_id`, estado y fecha.
+
+Endpoints de consulta:
+
+- `GET /api/v1/triage/results` con filtros (estado, origen, grupo, de prueba, rango de fechas) y paginación.
+- `GET /api/v1/triage/results/{id}`.
+
+### 6. Página de desarrollo
+
+Para revisar los resultados sin frontend, añade una página HTML sencilla servida por FastAPI (p. ej. `GET /dev/triage`):
+
+- **Solo existe con `APP_ENV=development`**; en cualquier otro entorno no se registra la ruta. Fuera del esquema OpenAPI.
+- Sin dependencias nuevas (HTML generado en Python). **Todo el contenido de los emails se escapa**: es entrada no confiable.
+- Muestra los últimos resultados en una tabla (fecha, remitente, asunto, estado, grupo, palabras clave que coincidieron, cambios previstos o aplicados, de prueba sí/no) con filtros básicos por query string y un enlace a cada email en Gmail.
+- Muestra los grupos actuales con sus palabras clave.
+- Un botón para lanzar una ejecución **de prueba** con un límite configurable.
+
+### 7. Logging
+
+Sigue las convenciones de `CLAUDE.md`. Además:
+
+- Eventos para el inicio y fin de cada ejecución (con `batch_id`, modo de prueba o real, totales) y para cada resultado guardado.
+- Eventos para los cambios en las reglas (grupo creado, editado, borrado, palabras añadidas o quitadas).
+- No registres el contenido de los emails.
+
+### 8. Tests
+
+- **Unitarios** (con los fakes existentes): modo solo palabras clave, sin coincidencia, saltar procesados y reprocesar, y, sobre todo, que **en modo de prueba no se produce ninguna escritura en Gmail** y que con el ajuste en `false` no se aplica nada aunque se pida; que la planificación no escribe; y que un cambio de reglas durante una ejecución no afecta a esa ejecución.
+- **Integración** de la normalización: insertar la misma palabra con otra capitalización o acentos en el mismo grupo viola la restricción única y se traduce a un error de dominio (409).
+- **Integración** (base de datos de test): repositorios de reglas y resultados, datos iniciales de la migración, endpoints de reglas, de ejecución y de resultados, y que la página de desarrollo no existe fuera de `development`.
+
+### 9. Documentación
+
+Además de lo que `CLAUDE.md` ya exige mantener (estructura del proyecto en `CLAUDE.md` y `README.md`):
+
+- Actualiza el estado del proyecto: el triage por palabras clave ya se puede ejecutar; el agente sigue sin estar conectado; el worker sigue siendo un placeholder salvo la tarea de triage.
+- Documenta en la arquitectura: reglas en base de datos, modo solo palabras clave, modo de prueba y el ajuste para aplicar en Gmail, historial `triage_results` y criterio de emails procesados.
+- Añade los comandos nuevos (comando de triage, migración) y cómo filtrar `logs/agents.jsonl` por `run_id` con `jq` para cuando se conecte el agente.
+- Documenta la página de desarrollo y las variables nuevas.
+- Regenera el cliente de la API del frontend si `CLAUDE.md` lo exige tras cambios en la API; no crees vistas en el frontend.
+
+### 10. Flujo de implementación
+
+1. Inspecciona el módulo `email_processing`, `emails`, la configuración, las migraciones y los tests.
+2. Hazme preguntas si hay decisiones importantes que no estén claras y propón el plan (tablas, endpoints, modo solo palabras clave, cómo garantizas que el modo de prueba no escribe en Gmail). Espera mi aprobación.
+3. Modelos, repositorios y migración con los datos iniciales.
+4. Reglas desde la base de datos en el clasificador y el servicio, y endpoints de gestión.
+5. Modo solo palabras clave, modo de prueba y ajuste de aplicación.
+6. Tabla `triage_results`, caso de uso de triage, endpoint, comando y tarea del worker.
+7. Endpoints de resultados y página de desarrollo.
+8. Tests.
+9. Lint, type check y tests con los comandos de `CLAUDE.md`.
+10. Documentación.
+
+### 11. Alcance
+
+- No conectes el agente ni implementes el flujo de propuestas.
+- No implementes el bucle del worker.
+- No hagas vistas en el frontend.
+- No añadas dependencias.
+- No hagas cambios fuera del alcance de esta tarea sin consultarlo antes.
+
+Antes de terminar, entrega un resumen de los cambios, los archivos modificados, cómo lanzar una prueba sobre mi buzón y revisar los resultados, y las decisiones pendientes.
+
+## 2026-12-21_17-37-13 — Respuestas al plan del triage por palabras clave
+
+Respuestas a las decisiones del plan de la entrada anterior:
+
+1. Los grupos vacíos pueden existir, pero un grupo vacío siempre estará desactivado.
+2. No guardes filas `skipped`.
+3. Esta parte es un poco más compleja y tienes razón en que para la paginación y otros temas es complicada. Vamos a poner que `limit` represente el número máximo de emails que se deben **procesar**, no el número de mensajes examinados. Los saltados no consumen límite de procesamiento. El servicio continuará leyendo referencias de email mientras no haya alcanzado el límite de emails **procesados**. La palabra clave es **procesado**. El resumen debe distinguir entre:
+   - referencias examinadas
+   - emails procesados
+   - emails saltados
+   - emails con coincidencias
+   - emails sin coincidencias
+   - emails con errores.
+4. Vale, mantengamos la unicidad propia de las etiquetas de Gmail (sin distinguir mayúsculas).
+
+## 2026-12-21_18-04-46 — Tope de lectura del triage (worker) y commit
+
+Vale, de todas las decisiones pendientes, yo creo que la que más me escama, y es cierto, es sobre el `limit` que no tiene tope. Como esto lo va a llevar un worker que se ejecuta cada cierto tiempo, deja en memoria que el límite es hasta la última vez que se ejecutó el worker y que el worker tiene que tener en la tabla de estado del worker una columna `last_successful_run`. Y prepara el commit; yo hago el pull request.

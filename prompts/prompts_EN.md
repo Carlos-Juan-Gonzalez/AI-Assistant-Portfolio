@@ -392,3 +392,162 @@ Update all dependencies (use the latest versions of the proposed list).
 ## 2026-12-18_12-17-43 — Design tokens in their own package and commit
 
 I have been looking at what you were doing while you did it and it is all fine. Since the design tokens are consumed by both mobile and web, I would like them out of `packages/core`, split into their own package, because I do not want consuming the design tokens to drag in unnecessary dependencies. Split them out and make the commit; I will open the pull request.
+
+## 2026-12-21_17-37-12 — Keyword triage: rules in the database, dry-run mode and history
+
+Let's finish the **programmatic** part of email filtering: make it actually runnable, make the keyword rules configurable and persistent, and let me review the results while developing, **without touching Gmail by default**.
+
+The pieces already exist and are tested (`KeywordClassifier`, `EmailProcessingService`, `GmailActions`, `TriageExecutor`, `EmailTriagePipeline`).
+
+**Out of scope:** the classification agent (the agent is not called in this task), keyword rule change proposals made by the agent, the worker's periodic loop and any frontend view. Do not delete or rewrite the agent code: it just stays disconnected from the flow.
+
+Do not start implementing anything until you have inspected the `email_processing` module, the `emails` module, `core/config.py`, the existing migrations and the tests, and proposed the plan to me.
+
+### 1. Keyword rules in the database
+
+Today the rules live in `DEFAULT_KEYWORD_RULES` and in `KeywordRuleStore` (memory, provisional). Move them to PostgreSQL:
+
+- Tables for the **groups** (rules) and their **keywords**. Each group has: label (unique), fields to search (`subject`, `body`), minimum number of matches, an **active/inactive** flag (to disable a group without deleting it while testing) and timestamps.
+- An Alembic migration that creates the tables and **inserts the 4 current rules** (`invoice`, `security`, `meeting`, `shipping`) as seed data.
+
+#### Keyword normalization
+
+- Normalization must be **consistent with the one `KeywordClassifier` uses** (reuse the same function; do not implement a second one).
+- The **original text** of each keyword is kept, and its **normalized version** is stored as well to guarantee uniqueness in PostgreSQL.
+- The database must prevent duplicates within a group with a **unique constraint on `(group_id, normalized_keyword)`**.
+- Do not introduce PostgreSQL extensions (e.g. `unaccent`, `citext`) or new dependencies without asking first.
+
+#### Run consistency
+
+- Each triage run works on an **immutable snapshot of the active rules**, loaded when it starts.
+- Rule changes made during a run only affect the following runs.
+- `KeywordClassifier` is built from that snapshot; remove the dependency on the in-memory `version` counter.
+- `KeywordRulesService` stays; proposals (`KeywordProposalStore`) may stay in memory, documented as provisional, because their flow is left for when I pick the agent up again. `approve()` must keep working against the rules in the database.
+
+### 2. Managing groups and keywords through the API
+
+Create the endpoints to manage my own groups and keywords (e.g. under `/api/v1/keyword-rules`):
+
+- List groups (with their keywords) and get one.
+- Create a group with its keywords.
+- Edit a group: label, fields, minimum matches, active/inactive.
+- Delete a group.
+- Add and remove keywords of a group.
+- Clear domain errors: missing group (404), duplicate label (409), validation (400/422). If removing keywords leaves a group empty, ask me what I prefer before deciding.
+
+### 3. Keyword-only triage runs
+
+- Configure the pipeline in **keyword-only mode**: if no rule matches, the email is recorded as **no match**, the agent is not called and the review label is not applied. Propose how to do it without breaking the full pipeline (e.g. a setting that disables the agent).
+- **Email source:** Gmail messages (read), with limit, Gmail search query and labels parameters (default `INBOX`), reusing what the `emails` module / `GmailClient` already offer.
+- **Already processed emails:** by default, skip those that already have a result really applied in Gmail. Test (dry-run) results block nothing, so a test can be repeated after changing the rules. Add an option to reprocess.
+- **A use case independent of its caller** (e.g. a triage service with `run(limit, query, labels, dry_run, reprocess)`), used by:
+  - a `POST /api/v1/triage/run` endpoint that returns a summary (processed, matches, no match, errors, skipped) and the results;
+  - a console command to launch it by hand (`python -m ...`), with the job in `worker/jobs.py` so the worker can reuse it in the future. **Do not implement the worker loop or scheduling** (`worker/main.py` stays a placeholder).
+
+### 4. Dry-run mode and applying to Gmail
+
+- **Gmail is not touched by default.** In dry-run mode emails are classified and the result is stored with the changes that *would have been* applied, but **no write is made to Gmail**: no `modify`, no label creation, nothing. Reads only.
+- Add a setting to `Settings` (e.g. `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS`, `false` by default). While it is `false`, **every run is a dry run**, even if the request asks otherwise (and the response says so). When I enable it, runs will apply the changes in Gmail unless the request asks for `dry_run`.
+
+#### Protecting the dry-run mode
+
+- **Explicitly separate planning the actions from executing them**: first a plan is computed (labels to add and remove, labels that would need creating, action) and then, only in real runs, a different component executes it in Gmail.
+- **Planning has no side effects in Gmail**: it can only read.
+- **No method that runs during `dry_run` may write to Gmail**, including label creation (today `GmailActions`/`resolve_category` can create them) and category changes.
+- `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=false` enforces dry-run mode **regardless of the parameters received**, and it is decided in a single place, when the run is built.
+- Safety **must not depend on scattered `dry_run` checks** in individual methods: in dry-run mode the component that writes to Gmail must not be available (e.g. it is not built, or it is replaced by one that only records the plan).
+- Tests must prove it with a Gmail fake that fails on any write.
+
+- Add the variable to `backend/.env.example` and to the Docker service if needed.
+
+### 5. Result history (`triage_results`)
+
+A table with one row per email and run (history, not just the last result), with at least:
+
+- Email data: `gmail_id`, `thread_id`, sender, subject, date.
+- Decision source (`keyword`, `agent`, `none`) and status (`applied`, `dry_run`, `no_match`, `needs_review`, `failed`, `skipped` or the ones you propose).
+- Group/category, matched keywords and score, action, confidence and reason.
+- Labels added and removed (or that would have been added and removed in dry-run mode).
+- Whether it was a dry run, `batch_id`, `run_id` (empty when there is no agent; ready for it), error and date.
+- Indexes to query by `gmail_id`, status and date.
+
+Query endpoints:
+
+- `GET /api/v1/triage/results` with filters (status, source, group, dry run, date range) and pagination.
+- `GET /api/v1/triage/results/{id}`.
+
+### 6. Development page
+
+To review the results without a frontend, add a simple HTML page served by FastAPI (e.g. `GET /dev/triage`):
+
+- **It only exists with `APP_ENV=development`**; in any other environment the route is not registered. Out of the OpenAPI schema.
+- No new dependencies (HTML generated in Python). **All email content is escaped**: it is untrusted input.
+- Shows the latest results in a table (date, sender, subject, status, group, matched keywords, planned or applied changes, dry run yes/no) with basic query-string filters and a link to each email in Gmail.
+- Shows the current groups with their keywords.
+- A button to launch a **dry** run with a configurable limit.
+
+### 7. Logging
+
+Follow the `CLAUDE.md` conventions. Also:
+
+- Events for the start and end of each run (with `batch_id`, dry or real mode, totals) and for each stored result.
+- Events for rule changes (group created, edited, deleted, keywords added or removed).
+- Do not log email content.
+
+### 8. Tests
+
+- **Unit** (with the existing fakes): keyword-only mode, no match, skipping processed emails and reprocessing, and above all that **dry-run mode makes no write to Gmail** and that with the setting at `false` nothing is applied even if requested; that planning does not write; and that a rule change during a run does not affect that run.
+- **Integration** for normalization: inserting the same keyword with different case or accents in the same group violates the unique constraint and is turned into a domain error (409).
+- **Integration** (test database): rule and result repositories, the migration's seed data, the rules, run and results endpoints, and that the development page does not exist outside `development`.
+
+### 9. Documentation
+
+Besides what `CLAUDE.md` already requires (project structure in `CLAUDE.md` and `README.md`):
+
+- Update the project status: keyword triage can now be run; the agent is still not connected; the worker is still a placeholder except for the triage job.
+- Document in the architecture: rules in the database, keyword-only mode, dry-run mode and the setting to apply in Gmail, the `triage_results` history and the processed-email criterion.
+- Add the new commands (triage command, migration) and how to filter `logs/agents.jsonl` by `run_id` with `jq` for when the agent is connected.
+- Document the development page and the new variables.
+- Regenerate the frontend API client if `CLAUDE.md` requires it after API changes; do not create frontend views.
+
+### 10. Implementation flow
+
+1. Inspect the `email_processing` and `emails` modules, the configuration, the migrations and the tests.
+2. Ask me if important decisions are unclear and propose the plan (tables, endpoints, keyword-only mode, how you guarantee that dry-run mode does not write to Gmail). Wait for my approval.
+3. Models, repositories and the migration with the seed data.
+4. Rules from the database in the classifier and the service, and the management endpoints.
+5. Keyword-only mode, dry-run mode and the apply setting.
+6. The `triage_results` table, the triage use case, endpoint, command and worker job.
+7. Results endpoints and the development page.
+8. Tests.
+9. Lint, type check and tests with the `CLAUDE.md` commands.
+10. Documentation.
+
+### 11. Scope
+
+- Do not connect the agent or implement the proposals flow.
+- Do not implement the worker loop.
+- Do not build frontend views.
+- Do not add dependencies.
+- Do not make changes outside the scope of this task without asking first.
+
+Before finishing, deliver a summary of the changes, the modified files, how to launch a test run on my mailbox and review the results, and the pending decisions.
+
+## 2026-12-21_17-37-13 — Answers to the keyword triage plan
+
+Answers to the plan decisions of the previous entry:
+
+1. Empty groups may exist, but an empty group is always inactive.
+2. Do not store `skipped` rows.
+3. This part is a bit more complex, and you are right that it is tricky for pagination and other things. Let `limit` be the maximum number of emails to **process**, not the number of messages examined. Skipped emails do not consume the processing limit. The service keeps reading email references until it reaches the limit of **processed** emails. The key word is **processed**. The summary must distinguish between:
+   - references examined
+   - emails processed
+   - emails skipped
+   - emails with matches
+   - emails without matches
+   - emails with errors.
+4. OK, let's keep Gmail's own label uniqueness (case-insensitive).
+
+## 2026-12-21_18-04-46 — Triage read bound (worker) and commit
+
+OK, of all the pending decisions, the one that worries me most, and rightly so, is the `limit` having no bound. Since this will be run by a worker that runs every so often, keep in memory that the bound is up to the last time the worker ran, and that the worker must have a `last_successful_run` column in the worker state table. And prepare the commit; I will open the pull request.
