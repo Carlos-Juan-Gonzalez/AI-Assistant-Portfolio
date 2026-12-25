@@ -664,14 +664,14 @@
         }
       }
     },
-    "/api/v1/keyword-rules/{group_id}/keywords": {
+    "/api/v1/keyword-rules/{group_id}/signals": {
       "post": {
         "tags": [
           "keyword-rules"
         ],
-        "summary": "Add Keywords",
-        "description": "All or nothing: a keyword already in the group (ignoring case and accents) -> 409.",
-        "operationId": "add_keywords_api_v1_keyword_rules__group_id__keywords_post",
+        "summary": "Add Signals",
+        "description": "All or nothing: a signal already in the group (same type and value) -> 409.",
+        "operationId": "add_signals_api_v1_keyword_rules__group_id__signals_post",
         "parameters": [
           {
             "name": "group_id",
@@ -688,7 +688,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/KeywordsAdd"
+                "$ref": "#/components/schemas/SignalsAdd"
               }
             }
           }
@@ -717,14 +717,14 @@
         }
       }
     },
-    "/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}": {
+    "/api/v1/keyword-rules/{group_id}/signals/{signal_id}": {
       "delete": {
         "tags": [
           "keyword-rules"
         ],
-        "summary": "Remove Keyword",
-        "description": "Removing the last keyword leaves the group empty and inactive.",
-        "operationId": "remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete",
+        "summary": "Remove Signal",
+        "description": "Removing the last signal leaves the group empty and inactive.",
+        "operationId": "remove_signal_api_v1_keyword_rules__group_id__signals__signal_id__delete",
         "parameters": [
           {
             "name": "group_id",
@@ -736,12 +736,12 @@
             }
           },
           {
-            "name": "keyword_id",
+            "name": "signal_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Keyword Id"
+              "title": "Signal Id"
             }
           }
         ],
@@ -1332,6 +1332,7 @@
       "EmailField": {
         "type": "string",
         "enum": [
+          "sender",
           "subject",
           "body"
         ],
@@ -1552,34 +1553,31 @@
             "maxLength": 225,
             "title": "Label"
           },
-          "fields": {
-            "items": {
-              "$ref": "#/components/schemas/EmailField"
-            },
-            "type": "array",
-            "title": "Fields",
-            "default": [
-              "subject",
-              "body"
-            ]
-          },
-          "min_matches": {
-            "type": "integer",
-            "minimum": 1,
-            "title": "Min Matches",
-            "default": 1
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000,
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority",
+            "description": "Lower numbers go first; ties are resolved by group id. Omitted: after the existing groups."
           },
           "is_active": {
             "type": "boolean",
             "title": "Is Active",
             "default": true
           },
-          "keywords": {
+          "signals": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Signal"
             },
             "type": "array",
-            "title": "Keywords",
+            "title": "Signals",
             "default": []
           }
         },
@@ -1588,7 +1586,7 @@
           "label"
         ],
         "title": "KeywordGroupCreate",
-        "description": "A new group. Without keywords it must be created inactive."
+        "description": "A new group. Without signals it must be created inactive."
       },
       "KeywordGroupRead": {
         "properties": {
@@ -1600,27 +1598,20 @@
             "type": "string",
             "title": "Label"
           },
-          "fields": {
-            "items": {
-              "$ref": "#/components/schemas/EmailField"
-            },
-            "type": "array",
-            "title": "Fields"
-          },
-          "min_matches": {
+          "priority": {
             "type": "integer",
-            "title": "Min Matches"
+            "title": "Priority"
           },
           "is_active": {
             "type": "boolean",
             "title": "Is Active"
           },
-          "keywords": {
+          "signals": {
             "items": {
-              "$ref": "#/components/schemas/KeywordRead"
+              "$ref": "#/components/schemas/SignalRead"
             },
             "type": "array",
-            "title": "Keywords"
+            "title": "Signals"
           },
           "created_at": {
             "type": "string",
@@ -1637,10 +1628,9 @@
         "required": [
           "id",
           "label",
-          "fields",
-          "min_matches",
+          "priority",
           "is_active",
-          "keywords",
+          "signals",
           "created_at",
           "updated_at"
         ],
@@ -1660,31 +1650,19 @@
             ],
             "title": "Label"
           },
-          "fields": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/EmailField"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Fields"
-          },
-          "min_matches": {
+          "priority": {
             "anyOf": [
               {
                 "type": "integer",
+                "maximum": 10000,
                 "minimum": 1
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Min Matches"
+            "title": "Priority",
+            "description": "Lower numbers go first; ties are resolved by group id."
           },
           "is_active": {
             "anyOf": [
@@ -1714,6 +1692,26 @@
           "count": {
             "type": "integer",
             "title": "Count"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "strength": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalStrength"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -1722,21 +1720,50 @@
           "field",
           "count"
         ],
-        "title": "KeywordMatch"
+        "title": "KeywordMatch",
+        "description": "A signal found in the email, and where (stored in triage_results)."
       },
-      "KeywordRead": {
+      "Signal": {
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/SignalType"
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 254,
+            "title": "Value"
+          },
+          "strength": {
+            "$ref": "#/components/schemas/SignalStrength"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "value",
+          "strength"
+        ],
+        "title": "Signal"
+      },
+      "SignalRead": {
         "properties": {
           "id": {
             "type": "integer",
             "title": "Id"
           },
-          "keyword": {
-            "type": "string",
-            "title": "Keyword"
+          "type": {
+            "$ref": "#/components/schemas/SignalType"
           },
-          "normalized_keyword": {
+          "strength": {
+            "$ref": "#/components/schemas/SignalStrength"
+          },
+          "value": {
             "type": "string",
-            "title": "Normalized Keyword"
+            "title": "Value"
+          },
+          "normalized_value": {
+            "type": "string",
+            "title": "Normalized Value"
           },
           "created_at": {
             "type": "string",
@@ -1747,28 +1774,46 @@
         "type": "object",
         "required": [
           "id",
-          "keyword",
-          "normalized_keyword",
+          "type",
+          "strength",
+          "value",
+          "normalized_value",
           "created_at"
         ],
-        "title": "KeywordRead"
+        "title": "SignalRead"
       },
-      "KeywordsAdd": {
+      "SignalStrength": {
+        "type": "string",
+        "enum": [
+          "strong",
+          "weak"
+        ],
+        "title": "SignalStrength"
+      },
+      "SignalType": {
+        "type": "string",
+        "enum": [
+          "sender",
+          "text"
+        ],
+        "title": "SignalType"
+      },
+      "SignalsAdd": {
         "properties": {
-          "keywords": {
+          "signals": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Signal"
             },
             "type": "array",
             "minItems": 1,
-            "title": "Keywords"
+            "title": "Signals"
           }
         },
         "type": "object",
         "required": [
-          "keywords"
+          "signals"
         ],
-        "title": "KeywordsAdd"
+        "title": "SignalsAdd"
       },
       "TriageAction": {
         "type": "string",

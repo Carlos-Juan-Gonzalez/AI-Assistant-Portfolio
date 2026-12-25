@@ -4,7 +4,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.api.main import app
 from app.modules.email_processing.models import TriageResult
 from app.modules.email_processing.repository import TriageResultRepository
-from app.test.integration.conftest import ClientFactory, FakeGmailClient, with_settings
+from app.test.integration.conftest import (
+    ClientFactory,
+    FakeGmailClient,
+    text_signals,
+    with_settings,
+)
 
 RULES = "/api/v1/keyword-rules"
 RUN = "/api/v1/triage/run"
@@ -13,7 +18,7 @@ RESULTS = "/api/v1/triage/results"
 
 async def seed(client: AsyncClient, gmail: FakeGmailClient) -> None:
     response = await client.post(
-        RULES, json={"label": "invoice", "keywords": ["factura"]}
+        RULES, json={"label": "invoice", "signals": text_signals("factura")}
     )
     assert response.status_code == 201, response.text
     gmail.add_message("m1", subject="Tu factura de diciembre")
@@ -45,7 +50,13 @@ async def test_default_run_is_dry_and_only_reads_gmail(
         "invoice"
     ]
     assert first["matched_keywords"] == [
-        {"keyword": "factura", "field": "subject", "count": 1}
+        {
+            "keyword": "factura",
+            "field": "subject",
+            "count": 1,
+            "type": "text",
+            "strength": "strong",
+        }
     ]
     assert first["rule_group_id"] is not None and first["run_id"] is None
     assert first["sender"] == "Sender <sender@example.com>"
@@ -150,11 +161,11 @@ async def test_applied_ids_ignore_dry_runs_and_no_match(
             mark_as_read=False,
         )
 
-    await repository.add(row("a", "applied", False))
-    await repository.add(row("b", "dry_run", True))
-    await repository.add(row("c", "no_match", False))
-    await repository.add(row("d", "needs_review", False))
-    await repository.add(row("e", "failed", False))
+    await repository.create(row("a", "applied", False))
+    await repository.create(row("b", "dry_run", True))
+    await repository.create(row("c", "no_match", False))
+    await repository.create(row("d", "needs_review", False))
+    await repository.create(row("e", "failed", False))
 
     assert await repository.applied_gmail_ids(["a", "b", "c", "d", "e", "x"]) == {
         "a",
@@ -162,10 +173,11 @@ async def test_applied_ids_ignore_dry_runs_and_no_match(
     }
 
 
-async def test_result_survives_a_group_deleted_during_the_run(
+async def test_result_keeps_the_id_of_a_deleted_group_and_old_matches(
+    client: AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    saved = await TriageResultRepository(session_factory).add(
+    saved = await TriageResultRepository(session_factory).create(
         TriageResult(
             batch_id="b",
             gmail_id="m1",
@@ -174,11 +186,16 @@ async def test_result_survives_a_group_deleted_during_the_run(
             dry_run=True,
             rule_group_id=424242,
             category="gone",
-            matched_keywords=[],
+            # As stored before signals had type and strength.
+            matched_keywords=[{"keyword": "x", "field": "body", "count": 2}],
             added_labels=[],
             removed_labels=[],
             labels_to_create=[],
             mark_as_read=False,
         )
     )
-    assert saved.id and saved.rule_group_id is None and saved.category == "gone"
+    read = (await client.get(f"{RESULTS}/{saved.id}")).json()
+    assert read["rule_group_id"] == 424242 and read["category"] == "gone"
+    assert read["matched_keywords"] == [
+        {"keyword": "x", "field": "body", "count": 2, "type": None, "strength": None}
+    ]

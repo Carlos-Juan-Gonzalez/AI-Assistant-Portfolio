@@ -12,6 +12,8 @@ def create_engine_and_session_factory(
     engine = create_async_engine(
         database_url,
         pool_pre_ping=True,
+        # Errors reach the logs: never with row values (senders, subjects...).
+        hide_parameters=True,
     )
 
     session_factory = async_sessionmaker(

@@ -9,7 +9,7 @@ is recreated at startup.
 import base64
 import os
 import socket
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -183,7 +183,9 @@ async def session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     await _ensure_database_exists(TEST_DATABASE_URL)
     engine, factory = create_engine_and_session_factory(TEST_DATABASE_URL)
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+        # Not drop_all: it does not know tables that the models no longer have.
+        await conn.execute(text("DROP SCHEMA public CASCADE"))
+        await conn.execute(text("CREATE SCHEMA public"))
         await conn.run_sync(Base.metadata.create_all)
 
     yield factory
@@ -231,7 +233,7 @@ def make_client(
     @asynccontextmanager
     async def factory(
         config: Settings | None = None, *, application: FastAPI | None = None
-    ) -> AsyncIterator[AsyncClient]:
+    ) -> AsyncGenerator[AsyncClient]:
         target = application or create_app(config or settings)
         target.dependency_overrides[get_session_factory] = lambda: session_factory
         target.dependency_overrides[get_gmail_client] = lambda: gmail
@@ -245,6 +247,11 @@ def make_client(
             target.dependency_overrides.clear()
 
     return factory
+
+
+def text_signals(*values: str, strength: str = "strong") -> list[dict[str, str]]:
+    """Text signals as the API receives them."""
+    return [{"type": "text", "strength": strength, "value": v} for v in values]
 
 
 def with_settings(**values: Any) -> Settings:

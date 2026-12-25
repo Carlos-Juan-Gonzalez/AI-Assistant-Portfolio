@@ -146,7 +146,7 @@ export interface paths {
         patch: operations["update_keyword_group_api_v1_keyword_rules__group_id__patch"];
         trace?: never;
     };
-    "/api/v1/keyword-rules/{group_id}/keywords": {
+    "/api/v1/keyword-rules/{group_id}/signals": {
         parameters: {
             query?: never;
             header?: never;
@@ -156,17 +156,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Add Keywords
-         * @description All or nothing: a keyword already in the group (ignoring case and accents) -> 409.
+         * Add Signals
+         * @description All or nothing: a signal already in the group (same type and value) -> 409.
          */
-        post: operations["add_keywords_api_v1_keyword_rules__group_id__keywords_post"];
+        post: operations["add_signals_api_v1_keyword_rules__group_id__signals_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}": {
+    "/api/v1/keyword-rules/{group_id}/signals/{signal_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -177,10 +177,10 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Remove Keyword
-         * @description Removing the last keyword leaves the group empty and inactive.
+         * Remove Signal
+         * @description Removing the last signal leaves the group empty and inactive.
          */
-        delete: operations["remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete"];
+        delete: operations["remove_signal_api_v1_keyword_rules__group_id__signals__signal_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -352,7 +352,7 @@ export interface components {
          * @description Parts of an email that classifiers can inspect.
          * @enum {string}
          */
-        EmailField: "subject" | "body";
+        EmailField: "sender" | "subject" | "body";
         /** EmailPartCreate */
         EmailPartCreate: {
             /** Mime Type */
@@ -425,34 +425,26 @@ export interface components {
         };
         /**
          * KeywordGroupCreate
-         * @description A new group. Without keywords it must be created inactive.
+         * @description A new group. Without signals it must be created inactive.
          */
         KeywordGroupCreate: {
             /** Label */
             label: string;
             /**
-             * Fields
-             * @default [
-             *       "subject",
-             *       "body"
-             *     ]
+             * Priority
+             * @description Lower numbers go first; ties are resolved by group id. Omitted: after the existing groups.
              */
-            fields: components["schemas"]["EmailField"][];
-            /**
-             * Min Matches
-             * @default 1
-             */
-            min_matches: number;
+            priority?: number | null;
             /**
              * Is Active
              * @default true
              */
             is_active: boolean;
             /**
-             * Keywords
+             * Signals
              * @default []
              */
-            keywords: string[];
+            signals: components["schemas"]["Signal"][];
         };
         /** KeywordGroupRead */
         KeywordGroupRead: {
@@ -460,14 +452,12 @@ export interface components {
             id: number;
             /** Label */
             label: string;
-            /** Fields */
-            fields: components["schemas"]["EmailField"][];
-            /** Min Matches */
-            min_matches: number;
+            /** Priority */
+            priority: number;
             /** Is Active */
             is_active: boolean;
-            /** Keywords */
-            keywords: components["schemas"]["KeywordRead"][];
+            /** Signals */
+            signals: components["schemas"]["SignalRead"][];
             /**
              * Created At
              * Format: date-time
@@ -486,39 +476,64 @@ export interface components {
         KeywordGroupUpdate: {
             /** Label */
             label?: string | null;
-            /** Fields */
-            fields?: components["schemas"]["EmailField"][] | null;
-            /** Min Matches */
-            min_matches?: number | null;
+            /**
+             * Priority
+             * @description Lower numbers go first; ties are resolved by group id.
+             */
+            priority?: number | null;
             /** Is Active */
             is_active?: boolean | null;
         };
-        /** KeywordMatch */
+        /**
+         * KeywordMatch
+         * @description A signal found in the email, and where (stored in triage_results).
+         */
         KeywordMatch: {
             /** Keyword */
             keyword: string;
             field: components["schemas"]["EmailField"];
             /** Count */
             count: number;
+            type?: components["schemas"]["SignalType"] | null;
+            strength?: components["schemas"]["SignalStrength"] | null;
         };
-        /** KeywordRead */
-        KeywordRead: {
+        /** Signal */
+        Signal: {
+            type: components["schemas"]["SignalType"];
+            /** Value */
+            value: string;
+            strength: components["schemas"]["SignalStrength"];
+        };
+        /** SignalRead */
+        SignalRead: {
             /** Id */
             id: number;
-            /** Keyword */
-            keyword: string;
-            /** Normalized Keyword */
-            normalized_keyword: string;
+            type: components["schemas"]["SignalType"];
+            strength: components["schemas"]["SignalStrength"];
+            /** Value */
+            value: string;
+            /** Normalized Value */
+            normalized_value: string;
             /**
              * Created At
              * Format: date-time
              */
             created_at: string;
         };
-        /** KeywordsAdd */
-        KeywordsAdd: {
-            /** Keywords */
-            keywords: string[];
+        /**
+         * SignalStrength
+         * @enum {string}
+         */
+        SignalStrength: "strong" | "weak";
+        /**
+         * SignalType
+         * @enum {string}
+         */
+        SignalType: "sender" | "text";
+        /** SignalsAdd */
+        SignalsAdd: {
+            /** Signals */
+            signals: components["schemas"]["Signal"][];
         };
         /**
          * TriageAction
@@ -1149,7 +1164,7 @@ export interface operations {
             };
         };
     };
-    add_keywords_api_v1_keyword_rules__group_id__keywords_post: {
+    add_signals_api_v1_keyword_rules__group_id__signals_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -1160,7 +1175,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["KeywordsAdd"];
+                "application/json": components["schemas"]["SignalsAdd"];
             };
         };
         responses: {
@@ -1184,13 +1199,13 @@ export interface operations {
             };
         };
     };
-    remove_keyword_api_v1_keyword_rules__group_id__keywords__keyword_id__delete: {
+    remove_signal_api_v1_keyword_rules__group_id__signals__signal_id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 group_id: number;
-                keyword_id: number;
+                signal_id: number;
             };
             cookie?: never;
         };

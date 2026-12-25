@@ -86,19 +86,30 @@ in `app/api/errors.py` (404, 409, 502).
 **keyword-only**; the classification agent is built but not connected.
 
 1. **Keyword rules in PostgreSQL** (`keyword_rule_groups`,
-   `keyword_rule_keywords`), managed through `/api/v1/keyword-rules`. A group
-   has a label (unique ignoring case, like Gmail labels), the fields to search
-   (`subject`, `body`), a minimum number of distinct matches and an
-   active/inactive flag. Keywords keep the text as typed plus a normalized form
-   (lowercase, no accents, single spaces: the same function the classifier
-   uses); the database rejects the same normalized keyword twice in a group
-   (409). An empty group always stays inactive: removing its last keyword
-   deactivates it. The four original rules (`invoice`, `security`, `meeting`,
-   `shipping`) are seeded by the migration.
+   `keyword_rule_signals`), managed through `/api/v1/keyword-rules`. A group
+   has a label (unique ignoring case, like Gmail labels), a priority (lower
+   numbers go first), an active/inactive flag and a list of **signals**:
+   - type `text` (whole word or phrase in the subject or body, ignoring case
+     and accents) or `sender` (`a@b.com` is that exact address; `b.com` is the
+     domain and its subdomains). Senders are compared with the real address of
+     the `From` header, never the display name.
+   - strength `strong` or `weak`. A group matches with one strong signal
+     anywhere, one weak text in the subject, or two distinct weak signals (a
+     weak sender counts as one).
+
+   The database rejects the same signal twice in a group (409). An empty group
+   always stays inactive, and an active one must be able to match (weak
+   senders alone cannot). The migration `c5d81f0a6b27` **deletes every earlier
+   rule** and loads seven groups, in this order: `Seguridad`,
+   `Trabajo/Procesos` (applications, next rounds and rejections),
+   `Trabajo/Ofertas`, `Facturas` (also subscriptions and renewals), `Compras`,
+   `Citas` and `Desarrollo`. Its downgrade restores the old schema without any
+   rules: the deleted ones cannot be recovered.
 2. **One snapshot per run.** A run loads the active rules once and classifies
    every email with them; rule changes during a run apply to the next one.
-3. **Keyword-only mode.** The best-scoring rule's label is the decision (the
-   email stays in the inbox). No match → the email is recorded as `no_match`:
+3. **Keyword-only mode.** If several groups match, the first by priority is
+   the decision, however many signals the others have (the email stays in the
+   inbox). No match → the email is recorded as `no_match`:
    no agent, no review label, Gmail untouched.
 4. **Plan, then apply.** Every decision becomes a plan (labels to add and
    remove, labels that would have to be created) computed by reading Gmail
@@ -113,7 +124,8 @@ in `app/api/errors.py` (404, 409, 502).
 6. **History (`triage_results`)**: one row per email and run, with the email
    (id, thread, sender, subject, date), decision source (`keyword`, `agent`,
    `none`), status (`applied`, `dry_run`, `no_match`, `needs_review`,
-   `failed`), group, matched keywords and score, action, confidence, reasoning,
+   `failed`), group, matched signals and where they were found
+   (sender, subject or body), score, action, confidence, reasoning,
    the labels added/removed (or that would be, in a dry run), labels to create,
    `batch_id`, `run_id` (agent runs, empty for now) and error.
 7. **Processed emails.** An email that already has a real `applied` (or
@@ -262,20 +274,20 @@ All endpoints are under `/api/v1`. Full schema at `/docs`.
 | PATCH | `/api/v1/emails/{id}/category` | Change its Gmail category |
 | POST | `/api/v1/emails/{id}/archive` | Archive (remove `INBOX`) |
 | DELETE | `/api/v1/emails/{id}` | Delete a stored email |
-| GET | `/api/v1/keyword-rules` | List keyword groups with their keywords (`active`) |
-| POST | `/api/v1/keyword-rules` | Create a group (`label`, `fields`, `min_matches`, `is_active`, `keywords`) |
+| GET | `/api/v1/keyword-rules` | List keyword groups with their signals, in priority order (`active`) |
+| POST | `/api/v1/keyword-rules` | Create a group (`label`, `priority`, `is_active`, `signals`: `type`, `strength`, `value`) |
 | GET | `/api/v1/keyword-rules/{group_id}` | Get a group |
-| PATCH | `/api/v1/keyword-rules/{group_id}` | Edit label, fields, minimum matches or active flag |
+| PATCH | `/api/v1/keyword-rules/{group_id}` | Edit label, priority or active flag |
 | DELETE | `/api/v1/keyword-rules/{group_id}` | Delete a group |
-| POST | `/api/v1/keyword-rules/{group_id}/keywords` | Add keywords (all or nothing; duplicates → 409) |
-| DELETE | `/api/v1/keyword-rules/{group_id}/keywords/{keyword_id}` | Remove a keyword (the last one deactivates the group) |
+| POST | `/api/v1/keyword-rules/{group_id}/signals` | Add signals (all or nothing; duplicates → 409) |
+| DELETE | `/api/v1/keyword-rules/{group_id}/signals/{signal_id}` | Remove a signal (the last one deactivates the group) |
 | POST | `/api/v1/triage/run` | Keyword-only triage run (`limit`, `query`, `labels`, `dry_run`, `reprocess`): summary + results |
 | GET | `/api/v1/triage/results` | Triage history (`status`, `source`, `category`, `dry_run`, `batch_id`, `gmail_id`, `date_from`, `date_to`, `offset`, `limit`) |
 | GET | `/api/v1/triage/results/{id}` | One triage result |
 
-Errors: 404 (missing group, keyword or result), 409 (duplicate label or
-keyword), 422 (invalid request), 400 (domain rule: reserved label, active
-group without enough keywords).
+Errors: 404 (missing group, signal or result), 409 (duplicate label or
+signal), 422 (invalid request), 400 (domain rule: reserved label, active
+group that could never match).
 
 Example:
 
@@ -344,7 +356,7 @@ jq -c 'select(.run_id == "<id>") | {timestamp, event, tool, status}' ../logs/age
 
 Triage runs log `triage.run.started` / `triage.run.finished` (with `batch_id`,
 dry or real mode and the totals) and `triage.result.saved` per email; rule
-changes log `keyword_rules.*`. Keyword-only runs have no agent, so they write
+changes log `keyword_rules.*` (never the values of the signals). Keyword-only runs have no agent, so they write
 nothing to `agents.jsonl` (`channel=app`; the command's own summary,
 `worker.triage.finished`, is `channel=worker`); once
 the agent is connected, the `run_id` stored in `triage_results` is the one to

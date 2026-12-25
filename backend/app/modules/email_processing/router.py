@@ -11,7 +11,7 @@ from app.modules.email_processing.schemas import (
     KeywordGroupCreate,
     KeywordGroupRead,
     KeywordGroupUpdate,
-    KeywordsAdd,
+    SignalsAdd,
     TriageResultFilters,
     TriageResultPage,
     TriageResultRead,
@@ -60,22 +60,22 @@ async def delete_keyword_group(group_id: int, service: KeywordRulesServiceDep) -
     await service.delete_group(group_id)
 
 
-@keyword_rules_router.post("/{group_id}/keywords", response_model=KeywordGroupRead)
-async def add_keywords(
-    group_id: int, data: KeywordsAdd, service: KeywordRulesServiceDep
+@keyword_rules_router.post("/{group_id}/signals", response_model=KeywordGroupRead)
+async def add_signals(
+    group_id: int, data: SignalsAdd, service: KeywordRulesServiceDep
 ) -> KeywordRuleGroup:
-    """All or nothing: a keyword already in the group (ignoring case and accents) -> 409."""
-    return await service.add_keywords(group_id, data.keywords)
+    """All or nothing: a signal already in the group (same type and value) -> 409."""
+    return await service.add_signals(group_id, data.signals)
 
 
 @keyword_rules_router.delete(
-    "/{group_id}/keywords/{keyword_id}", response_model=KeywordGroupRead
+    "/{group_id}/signals/{signal_id}", response_model=KeywordGroupRead
 )
-async def remove_keyword(
-    group_id: int, keyword_id: int, service: KeywordRulesServiceDep
+async def remove_signal(
+    group_id: int, signal_id: int, service: KeywordRulesServiceDep
 ) -> KeywordRuleGroup:
-    """Removing the last keyword leaves the group empty and inactive."""
-    return await service.remove_keyword(group_id, keyword_id)
+    """Removing the last signal leaves the group empty and inactive."""
+    return await service.remove_signal(group_id, signal_id)
 
 
 # --- Triage ----------------------------------------------------------------------------

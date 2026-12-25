@@ -43,11 +43,11 @@ class KeywordGroupNotFound(NotFoundError):
         self.group_id = group_id
 
 
-class KeywordNotFound(NotFoundError):
-    def __init__(self, group_id: int, keyword_id: int) -> None:
-        super().__init__(f"Keyword {keyword_id} not found in group {group_id}")
+class SignalNotFound(NotFoundError):
+    def __init__(self, group_id: int, signal_id: int) -> None:
+        super().__init__(f"Signal {signal_id} not found in group {group_id}")
         self.group_id = group_id
-        self.keyword_id = keyword_id
+        self.signal_id = signal_id
 
 
 class KeywordGroupLabelConflict(ConflictError):
@@ -58,19 +58,20 @@ class KeywordGroupLabelConflict(ConflictError):
         self.label = label
 
 
-class DuplicateKeyword(ConflictError):
-    """The group already has this keyword (compared ignoring case and accents)."""
+class DuplicateSignal(ConflictError):
+    """The group already has this signal (same type and normalized value)."""
 
     def __init__(self, group_id: int | None) -> None:
         super().__init__(
-            f"Keyword rule group {group_id} already has one of these keywords "
-            "(keywords are compared ignoring case, accents and extra spaces)"
+            f"Keyword rule group {group_id} already has one of these signals "
+            "(texts are compared ignoring case, accents and extra spaces; "
+            "senders ignoring case)"
         )
         self.group_id = group_id
 
 
 class InvalidKeywordGroup(DomainError):
-    """The group would break a rule (reserved label, active without keywords...)."""
+    """The group would break a rule (reserved label, active without signals...)."""
 
 
 # --- Triage results --------------------------------------------------------------------

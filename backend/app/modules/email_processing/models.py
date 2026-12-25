@@ -20,18 +20,20 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, IdTimestampMixin
-from app.modules.email_processing.classifiers.keyword import normalize_keyword
 from app.modules.email_processing.schemas import (
-    KEYWORD_MAX_LENGTH,
     LABEL_MAX_LENGTH,
+    SIGNAL_MAX_LENGTH,
     DecisionSource,
+    Signal,
+    SignalStrength,
+    SignalType,
     TriageAction,
     TriageStatus,
 )
 
 # Constraint names the repositories translate into domain errors.
 UQ_GROUP_LABEL = "uq_keyword_rule_groups_lower_label"
-UQ_GROUP_KEYWORD = "uq_keyword_rule_keywords_group_id_normalized_keyword"
+UQ_GROUP_SIGNAL = "uq_keyword_rule_signals_group_id_type_normalized_value"
 
 
 def _in(column: str, values: type[Any]) -> str:
@@ -43,25 +45,21 @@ class KeywordRuleGroup(IdTimestampMixin, Base):
     """One keyword rule: emails matching it get `label` in Gmail."""
 
     __tablename__ = "keyword_rule_groups"
-    __table_args__ = (
-        CheckConstraint("min_matches >= 1", name="min_matches_positive"),
-        CheckConstraint("cardinality(fields) >= 1", name="fields_not_empty"),
-    )
+    __table_args__ = (CheckConstraint("priority >= 1", name="priority_positive"),)
 
     # Unique ignoring case, as Gmail label names (functional index below).
     label: Mapped[str] = mapped_column(String(LABEL_MAX_LENGTH))
-    # EmailField values: "subject", "body".
-    fields: Mapped[list[str]] = mapped_column(ARRAY(String(16)))
-    min_matches: Mapped[int] = mapped_column(default=1)
+    # Lower numbers go first; ties are resolved by id.
+    priority: Mapped[int]
     # Inactive groups are ignored by triage; an empty group is always inactive.
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=true()
     )
 
-    keywords: Mapped[list["KeywordRuleKeyword"]] = relationship(
+    signals: Mapped[list["KeywordRuleSignal"]] = relationship(
         back_populates="group",
         cascade="all, delete-orphan",
-        order_by="KeywordRuleKeyword.id",
+        order_by="KeywordRuleSignal.id",
         lazy="selectin",  # eager load: implicit lazy loading does not work with async
     )
 
@@ -69,25 +67,40 @@ class KeywordRuleGroup(IdTimestampMixin, Base):
 Index(UQ_GROUP_LABEL, func.lower(KeywordRuleGroup.label), unique=True)
 
 
-class KeywordRuleKeyword(IdTimestampMixin, Base):
-    __tablename__ = "keyword_rule_keywords"
+class KeywordRuleSignal(IdTimestampMixin, Base):
+    __tablename__ = "keyword_rule_signals"
     __table_args__ = (
-        UniqueConstraint("group_id", "normalized_keyword", name=UQ_GROUP_KEYWORD),
+        UniqueConstraint("group_id", "type", "normalized_value", name=UQ_GROUP_SIGNAL),
+        CheckConstraint(_in("type", SignalType), name="type_valid"),
+        CheckConstraint(_in("strength", SignalStrength), name="strength_valid"),
     )
 
     group_id: Mapped[int] = mapped_column(
         ForeignKey("keyword_rule_groups.id", ondelete="CASCADE"), index=True
     )
-    keyword: Mapped[str] = mapped_column(String(KEYWORD_MAX_LENGTH))  # as typed
-    # normalize_keyword(keyword): what the classifier matches; unique per group.
-    normalized_keyword: Mapped[str] = mapped_column(String(KEYWORD_MAX_LENGTH))
+    type: Mapped[str] = mapped_column(String(16))
+    strength: Mapped[str] = mapped_column(String(16))
+    value: Mapped[str] = mapped_column(String(SIGNAL_MAX_LENGTH))  # as typed
+    # Signal.normalized: what the classifier compares; unique per group and type.
+    normalized_value: Mapped[str] = mapped_column(String(SIGNAL_MAX_LENGTH))
 
-    group: Mapped[KeywordRuleGroup] = relationship(back_populates="keywords")
+    group: Mapped[KeywordRuleGroup] = relationship(back_populates="signals")
 
     @classmethod
-    def from_text(cls, keyword: str) -> "KeywordRuleKeyword":
-        keyword = keyword.strip()
-        return cls(keyword=keyword, normalized_keyword=normalize_keyword(keyword))
+    def from_signal(cls, signal: Signal) -> "KeywordRuleSignal":
+        return cls(
+            type=signal.type.value,
+            strength=signal.strength.value,
+            value=signal.value,
+            normalized_value=signal.normalized,
+        )
+
+    def to_signal(self) -> Signal:
+        return Signal(
+            type=SignalType(self.type),
+            strength=SignalStrength(self.strength),
+            value=self.value,
+        )
 
 
 class TriageResult(IdTimestampMixin, Base):
@@ -126,10 +139,10 @@ class TriageResult(IdTimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), index=True)
     dry_run: Mapped[bool] = mapped_column(Boolean)
     category: Mapped[str | None] = mapped_column(String(LABEL_MAX_LENGTH))
-    rule_group_id: Mapped[int | None] = mapped_column(
-        ForeignKey("keyword_rule_groups.id", ondelete="SET NULL")
-    )
-    # [{"keyword", "field", "count"}] of the winning rule.
+    # Historical id, no foreign key: it is kept after the group is deleted.
+    rule_group_id: Mapped[int | None]
+    # KeywordMatch list of the winning rule; rows from before signals existed
+    # have no "type" nor "strength".
     matched_keywords: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     score: Mapped[float | None] = mapped_column(Float)
     action: Mapped[str | None] = mapped_column(String(16))

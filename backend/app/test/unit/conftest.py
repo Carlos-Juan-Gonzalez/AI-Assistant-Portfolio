@@ -5,13 +5,13 @@ import pytest
 from app.integrations.gmail.client import GmailClient
 from app.modules.email_processing.actions import GmailActions
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
-from app.test.unit.fakes import REVIEW, TRASH, FakeGmail
+from app.test.unit.fakes import REVIEW, TRASH, FakeGmail, rule
 
 
 @pytest.fixture
 def rules() -> tuple[KeywordRule, ...]:
     """Snapshot of the active rules, as a triage run loads it."""
-    return (KeywordRule(id=1, label="invoice", keywords=("factura",)),)
+    return (rule("invoice", "factura", id=1),)
 
 
 @pytest.fixture

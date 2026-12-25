@@ -7,17 +7,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base_repository import BaseRepository
-from app.modules.email_processing.classifiers.keyword import normalize_keyword
 from app.modules.email_processing.exceptions import (
-    DuplicateKeyword,
+    DuplicateSignal,
     KeywordGroupLabelConflict,
-    KeywordNotFound,
+    SignalNotFound,
 )
 from app.modules.email_processing.models import (
-    UQ_GROUP_KEYWORD,
     UQ_GROUP_LABEL,
+    UQ_GROUP_SIGNAL,
     KeywordRuleGroup,
-    KeywordRuleKeyword,
+    KeywordRuleSignal,
     TriageResult,
 )
 from app.modules.email_processing.rules.keyword_rules import (
@@ -25,7 +24,8 @@ from app.modules.email_processing.rules.keyword_rules import (
     check_group_state,
 )
 from app.modules.email_processing.schemas import (
-    EmailField,
+    Signal,
+    SignalRef,
     TriageResultFilters,
     TriageStatus,
 )
@@ -33,6 +33,10 @@ from app.modules.email_processing.schemas import (
 # Results that mean "Gmail was really modified": those emails are skipped by
 # later runs unless they ask to reprocess.
 APPLIED_STATUSES = (TriageStatus.APPLIED, TriageStatus.NEEDS_REVIEW)
+
+
+# Gap left after the last group when no priority is given.
+PRIORITY_STEP = 10
 
 
 def _constraint_name(exc: IntegrityError) -> str | None:
@@ -48,21 +52,20 @@ def _domain_error(
     name = _constraint_name(exc)
     if name == UQ_GROUP_LABEL:
         return KeywordGroupLabelConflict(label)
-    if name == UQ_GROUP_KEYWORD:
-        return DuplicateKeyword(group_id)
+    if name == UQ_GROUP_SIGNAL:
+        return DuplicateSignal(group_id)
     return exc
 
 
 def _check(group: KeywordRuleGroup) -> None:
     check_group_state(
         is_active=group.is_active,
-        keyword_count=len(group.keywords),
-        min_matches=group.min_matches,
+        signals=[signal.to_signal() for signal in group.signals],
     )
 
 
 class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
-    """Keyword rule groups and their keywords.
+    """Keyword rule groups and their signals.
 
     Each write runs in one session: the group invariants (check_group_state)
     are checked on the state that is committed, and unique violations are
@@ -74,7 +77,10 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
     async def list_groups(
         self, *, active: bool | None = None
     ) -> Sequence[KeywordRuleGroup]:
-        stmt = select(KeywordRuleGroup).order_by(func.lower(KeywordRuleGroup.label))
+        """In priority order (the order in which triage decides)."""
+        stmt = select(KeywordRuleGroup).order_by(
+            KeywordRuleGroup.priority, KeywordRuleGroup.id
+        )
         if active is not None:
             stmt = stmt.where(KeywordRuleGroup.is_active.is_(active))
         async with self._session_factory() as session:
@@ -90,32 +96,30 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
             KeywordRule(
                 id=group.id,
                 label=group.label,
-                keywords=tuple(kw.keyword for kw in group.keywords),
-                fields=tuple(EmailField(field) for field in group.fields),
-                min_matches=group.min_matches,
+                priority=group.priority,
+                signals=tuple(signal.to_signal() for signal in group.signals),
             )
             for group in await self.list_groups(active=True)
-            if group.keywords  # invariant: never empty, but never crash a run on it
+            if group.signals  # invariant: never empty, but never crash a run on it
         )
 
     async def create_group(
         self,
         *,
         label: str,
-        fields: Iterable[str],
-        min_matches: int,
         is_active: bool,
-        keywords: Iterable[str],
+        signals: Iterable[Signal],
+        priority: int | None = None,
     ) -> KeywordRuleGroup:
+        """Without `priority` the group goes after the existing ones."""
         group = KeywordRuleGroup(
             label=label,
-            fields=list(fields),
-            min_matches=min_matches,
             is_active=is_active,
-            keywords=[KeywordRuleKeyword.from_text(kw) for kw in keywords],
+            signals=[KeywordRuleSignal.from_signal(signal) for signal in signals],
         )
         _check(group)
         async with self._session_factory() as session:
+            group.priority = priority or await self._last_priority(session)
             session.add(group)
             await self._commit(session, label=label, group_id=None)
             return await self._reload(session, group.id)
@@ -133,51 +137,50 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
             await self._commit(session, label=group.label, group_id=group_id)
             return await self._reload(session, group_id)
 
-    async def add_keywords(
-        self, group_id: int, keywords: Iterable[str]
+    async def add_signals(
+        self, group_id: int, signals: Iterable[Signal]
     ) -> KeywordRuleGroup | None:
-        """All or nothing: a duplicate (also within `keywords`) rejects them all."""
+        """All or nothing: a duplicate (also within `signals`) rejects them all."""
         async with self._session_factory() as session:
             group = await self._lock(session, group_id)
             if group is None:
                 return None
-            group.keywords.extend(KeywordRuleKeyword.from_text(kw) for kw in keywords)
-            group.updated_at = datetime.now(
-                UTC
-            )  # a keyword change is a change of the group
+            group.signals.extend(KeywordRuleSignal.from_signal(s) for s in signals)
+            # A signal change is a change of the group.
+            group.updated_at = datetime.now(UTC)
             await self._commit(session, label=group.label, group_id=group_id)
             return await self._reload(session, group_id)
 
-    async def remove_keyword(
-        self, group_id: int, keyword_id: int
+    async def remove_signal(
+        self, group_id: int, signal_id: int
     ) -> KeywordRuleGroup | None:
-        """Removing the last keyword deactivates the group (empty groups are inactive)."""
+        """Removing the last signal deactivates the group (empty groups are inactive)."""
         async with self._session_factory() as session:
             group = await self._lock(session, group_id)
             if group is None:
                 return None
-            keyword = next((kw for kw in group.keywords if kw.id == keyword_id), None)
-            if keyword is None:
-                raise KeywordNotFound(group_id, keyword_id)
-            group.keywords.remove(keyword)
-            if not group.keywords:
+            signal = next((s for s in group.signals if s.id == signal_id), None)
+            if signal is None:
+                raise SignalNotFound(group_id, signal_id)
+            group.signals.remove(signal)
+            if not group.signals:
                 group.is_active = False
             _check(group)
             group.updated_at = datetime.now(UTC)
             await self._commit(session, label=group.label, group_id=group_id)
             return await self._reload(session, group_id)
 
-    async def apply_keyword_change(
-        self, label: str, *, add: Sequence[str], remove: Collection[str]
+    async def apply_signal_change(
+        self, label: str, *, add: Sequence[Signal], remove: Collection[SignalRef]
     ) -> KeywordRuleGroup | None:
         """Change of an approved proposal, in one transaction.
 
-        Unknown label: a new active group with the `add` keywords (None if
-        there are none). Keywords are compared normalized: removing "Pago"
-        removes "pago", adding an existing keyword is a no-op. A group left
-        without keywords is deactivated, not deleted.
+        Unknown label: a new active group, last in priority, with the `add`
+        signals (None if there are none). Signals are compared by type and
+        normalized value; adding an existing one only updates its strength. A
+        group left without signals is deactivated, not deleted.
         """
-        removed = {normalize_keyword(kw) for kw in remove}
+        removed = {ref.key for ref in remove}
         async with self._session_factory() as session:
             group = await self._by_label(session, label, lock=True)
             if group is None:
@@ -185,24 +188,24 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
                     return None
                 group = KeywordRuleGroup(
                     label=label,
-                    fields=[EmailField.SUBJECT, EmailField.BODY],
-                    min_matches=1,
+                    priority=await self._last_priority(session),
                     is_active=True,
-                    keywords=[],
+                    signals=[],
                 )
                 session.add(group)
 
-            group.keywords = [
-                kw for kw in group.keywords if kw.normalized_keyword not in removed
+            group.signals = [
+                s for s in group.signals if s.to_signal().key not in removed
             ]
-            # DELETE before INSERT: re-adding a removed keyword must not collide.
+            # DELETE before INSERT: re-adding a removed signal must not collide.
             await session.flush()
-            seen = {kw.normalized_keyword for kw in group.keywords}
-            for text in add:
-                if (normalized := normalize_keyword(text)) not in seen:
-                    group.keywords.append(KeywordRuleKeyword.from_text(text))
-                    seen.add(normalized)
-            if not group.keywords:
+            current = {s.to_signal().key: s for s in group.signals}
+            for signal in add:
+                if (row := current.get(signal.key)) is None:
+                    row = current[signal.key] = KeywordRuleSignal.from_signal(signal)
+                    group.signals.append(row)
+                row.strength = signal.strength.value
+            if not group.signals:
                 group.is_active = False
             _check(group)
             group.updated_at = datetime.now(UTC)
@@ -210,6 +213,10 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
             return await self._reload(session, group.id)
 
     # --- Helpers ------------------------------------------------------------------------
+
+    async def _last_priority(self, session: AsyncSession) -> int:
+        highest = await session.scalar(select(func.max(KeywordRuleGroup.priority)))
+        return (highest or 0) + PRIORITY_STEP
 
     async def _commit(
         self, session: AsyncSession, *, label: str, group_id: int | None
@@ -246,7 +253,7 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
         return await session.scalar(stmt)
 
     async def _reload(self, session: AsyncSession, group_id: int) -> KeywordRuleGroup:
-        # Fresh state after commit: timestamps, keyword ids and order.
+        # Fresh state after commit: timestamps, signal ids and order.
         stmt = (
             select(KeywordRuleGroup)
             .where(KeywordRuleGroup.id == group_id)
@@ -257,27 +264,8 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
         return group
 
 
-def _copy_without_group(result: TriageResult) -> TriageResult:
-    values = {
-        column.key: getattr(result, column.key)
-        for column in TriageResult.__table__.columns
-        if column.key not in {"id", "created_at", "updated_at", "rule_group_id"}
-    }
-    return TriageResult(**values)
-
-
 class TriageResultRepository(BaseRepository[TriageResult]):
     model = TriageResult
-
-    async def add(self, result: TriageResult) -> TriageResult:
-        """Store one result. If its rule group was deleted during the run
-        (the run works on a snapshot), the row is kept without the group id."""
-        try:
-            return await self.create(result)
-        except IntegrityError:
-            if result.rule_group_id is None:
-                raise
-        return await self.create(_copy_without_group(result))
 
     async def applied_gmail_ids(self, gmail_ids: Collection[str]) -> set[str]:
         """The given emails that already have a real (not dry-run) applied result."""

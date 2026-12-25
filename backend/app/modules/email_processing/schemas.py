@@ -1,25 +1,82 @@
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.modules.email_processing.normalization import (
+    normalize_keyword,
+    normalize_sender,
+)
+
 # Gmail label names are at most 225 characters.
 LABEL_MAX_LENGTH = 225
-KEYWORD_MAX_LENGTH = 200
+SIGNAL_MAX_LENGTH = 254
+PRIORITY_MAX = 10_000
 
 
 class EmailField(StrEnum):
     """Parts of an email that classifiers can inspect."""
 
+    SENDER = "sender"  # real address of the From header, never the display name
     SUBJECT = "subject"
     BODY = "body"  # plain text built from the parts' `data`
+
+
+class SignalType(StrEnum):
+    SENDER = "sender"  # "a@b.com": that address; "b.com": the domain and subdomains
+    TEXT = "text"  # whole word or phrase in the subject or the body
+
+
+class SignalStrength(StrEnum):
+    STRONG = "strong"  # enough on its own
+    WEAK = "weak"  # enough in the subject; elsewhere it needs another weak signal
+
+
+class SignalRef(BaseModel):
+    """Identifies a signal inside a group: its type and normalized value."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: SignalType
+    value: str = Field(max_length=SIGNAL_MAX_LENGTH)
+
+    @model_validator(mode="after")
+    def _valid_value(self) -> Self:
+        # Messages never include the value: it may be somebody's address.
+        if self.type == SignalType.SENDER and normalize_sender(self.value) is None:
+            raise ValueError("a sender must be an address (a@b.com) or a domain")
+        if not 0 < len(self.normalized) <= SIGNAL_MAX_LENGTH:
+            raise ValueError("the text of a signal is empty or too long")
+        return self
+
+    @field_validator("value")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        return value.strip()
+
+    @property
+    def normalized(self) -> str:
+        """What the classifier compares; unique per group and type."""
+        if self.type == SignalType.SENDER:
+            return normalize_sender(self.value) or ""
+        return normalize_keyword(self.value)
+
+    @property
+    def key(self) -> tuple[SignalType, str]:
+        return self.type, self.normalized
+
+
+class Signal(SignalRef):
+    strength: SignalStrength
 
 
 class EmailContent(BaseModel):
     """Email ready for the classifiers: everything already as plain text."""
 
     gmail_id: str
+    sender: str = ""  # address only, lowercase; "" if missing or ambiguous
     subject: str = ""
     body: str = ""
 
@@ -28,9 +85,14 @@ class EmailContent(BaseModel):
 
 
 class KeywordMatch(BaseModel):
-    keyword: str
+    """A signal found in the email, and where (stored in triage_results)."""
+
+    keyword: str  # the signal's value
     field: EmailField
     count: int
+    # None in results stored before signals had type and strength.
+    type: SignalType | None = None
+    strength: SignalStrength | None = None
 
 
 class ClassificationResult(BaseModel):
@@ -131,11 +193,14 @@ class ProposalStatus(StrEnum):
 
 
 class KeywordChangeRequest(BaseModel):
-    """Change to one rule: add and/or remove keywords. An unknown label creates a rule."""
+    """Change to one rule: add and/or remove signals. An unknown label creates a rule.
+
+    Adding a signal the rule already has only updates its strength.
+    """
 
     label: str = Field(min_length=1)
-    add: list[str] = []
-    remove: list[str] = []
+    add: list[Signal] = []
+    remove: list[SignalRef] = []
     reason: str = ""
 
     @field_validator("label")
@@ -143,15 +208,10 @@ class KeywordChangeRequest(BaseModel):
     def _strip_label(cls, label: str) -> str:
         return label.strip()
 
-    @field_validator("add", "remove")
-    @classmethod
-    def _strip_keywords(cls, keywords: list[str]) -> list[str]:
-        return [kw.strip() for kw in keywords if kw.strip()]
-
     @model_validator(mode="after")
     def _not_empty(self) -> "KeywordChangeRequest":
         if not self.add and not self.remove:
-            raise ValueError("a change must add or remove at least one keyword")
+            raise ValueError("a change must add or remove at least one signal")
         return self
 
 
@@ -166,13 +226,6 @@ class KeywordChangeProposal(KeywordChangeRequest):
 # --- Keyword rule groups (API) -------------------------------------------------------
 
 
-def _clean_keywords(keywords: list[str]) -> list[str]:
-    cleaned = [kw.strip() for kw in keywords if kw.strip()]
-    if any(len(kw) > KEYWORD_MAX_LENGTH for kw in cleaned):
-        raise ValueError(f"keywords are at most {KEYWORD_MAX_LENGTH} characters")
-    return cleaned
-
-
 def _clean_label(label: str) -> str:
     label = label.strip()
     if not label:
@@ -180,44 +233,35 @@ def _clean_label(label: str) -> str:
     return label
 
 
-def _clean_fields(fields: list[EmailField]) -> list[EmailField]:
-    unique = list(dict.fromkeys(fields))
-    if not unique:
-        raise ValueError("at least one field is required")
-    return unique
+PRIORITY_DESCRIPTION = "Lower numbers go first; ties are resolved by group id."
 
 
 class KeywordGroupCreate(BaseModel):
-    """A new group. Without keywords it must be created inactive."""
+    """A new group. Without signals it must be created inactive."""
 
     label: str = Field(max_length=LABEL_MAX_LENGTH)
-    fields: list[EmailField] = [EmailField.SUBJECT, EmailField.BODY]
-    min_matches: int = Field(default=1, ge=1)
+    priority: int | None = Field(
+        default=None,
+        ge=1,
+        le=PRIORITY_MAX,
+        description=f"{PRIORITY_DESCRIPTION} Omitted: after the existing groups.",
+    )
     is_active: bool = True
-    keywords: list[str] = []
+    signals: list[Signal] = []
 
     @field_validator("label")
     @classmethod
     def _label(cls, label: str) -> str:
         return _clean_label(label)
 
-    @field_validator("fields")
-    @classmethod
-    def _fields(cls, fields: list[EmailField]) -> list[EmailField]:
-        return _clean_fields(fields)
-
-    @field_validator("keywords")
-    @classmethod
-    def _keywords(cls, keywords: list[str]) -> list[str]:
-        return _clean_keywords(keywords)
-
 
 class KeywordGroupUpdate(BaseModel):
     """Partial update: only the fields sent are changed."""
 
     label: str | None = Field(default=None, max_length=LABEL_MAX_LENGTH)
-    fields: list[EmailField] | None = None
-    min_matches: int | None = Field(default=None, ge=1)
+    priority: int | None = Field(
+        default=None, ge=1, le=PRIORITY_MAX, description=PRIORITY_DESCRIPTION
+    )
     is_active: bool | None = None
 
     @field_validator("label")
@@ -225,30 +269,19 @@ class KeywordGroupUpdate(BaseModel):
     def _label(cls, label: str | None) -> str | None:
         return None if label is None else _clean_label(label)
 
-    @field_validator("fields")
-    @classmethod
-    def _fields(cls, fields: list[EmailField] | None) -> list[EmailField] | None:
-        return None if fields is None else _clean_fields(fields)
+
+class SignalsAdd(BaseModel):
+    signals: list[Signal] = Field(min_length=1)
 
 
-class KeywordsAdd(BaseModel):
-    keywords: list[str] = Field(min_length=1)
-
-    @field_validator("keywords")
-    @classmethod
-    def _keywords(cls, keywords: list[str]) -> list[str]:
-        cleaned = _clean_keywords(keywords)
-        if not cleaned:
-            raise ValueError("at least one non-empty keyword is required")
-        return cleaned
-
-
-class KeywordRead(BaseModel):
+class SignalRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    keyword: str
-    normalized_keyword: str
+    type: SignalType
+    strength: SignalStrength
+    value: str
+    normalized_value: str
     created_at: datetime
 
 
@@ -257,10 +290,9 @@ class KeywordGroupRead(BaseModel):
 
     id: int
     label: str
-    fields: list[EmailField]
-    min_matches: int
+    priority: int
     is_active: bool
-    keywords: list[KeywordRead]
+    signals: list[SignalRead]
     created_at: datetime
     updated_at: datetime
 
