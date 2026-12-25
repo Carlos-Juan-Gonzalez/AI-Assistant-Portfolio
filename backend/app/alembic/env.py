@@ -12,6 +12,7 @@ from app.db.base import Base
 # Import models here so autogenerate can detect them.
 from app.modules.email_processing import models as email_processing_models  # noqa: F401
 from app.modules.emails import models as emails_models  # noqa: F401
+from app.worker import state as worker_state  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

@@ -8,10 +8,12 @@
 2. Otherwise, with an agent, the agent reads the email and returns a
    structured decision (category, action, mark_as_read, confidence,
    reasoning). Without an agent (keyword-only mode, the only one wired today)
-   the email is `no_match`: nothing is planned, Gmail is not touched.
+   the email goes to review (`needs_review`, source `none`).
 3. TriagePlanner turns the decision into a TriagePlan, reading Gmail only.
    Agent decisions with low confidence or an unknown category become "review
-   label only".
+   label only". Every plan takes the email out of the inbox, always with a
+   label (TriagePlanner._file): `keep` and `archive` both mean "label and
+   archive"; spam and trash keep their own destination.
 4. A PlanApplier executes the plan: GmailPlanApplier writes it to Gmail in
    one call; DryRunApplier only returns it. Which one exists is decided once,
    in build_triage_pipeline(dry_run=...): in a dry run no Gmail writer is
@@ -39,6 +41,10 @@ from app.integrations.claude_agent.client import ClaudeAgentClient
 from app.integrations.claude_agent.exceptions import ClaudeAgentError
 from app.integrations.claude_agent.tracing import AgentRunStatus, agent_run
 from app.integrations.gmail.client import GmailClient, ReadOnlyGmail
+from app.integrations.gmail.exceptions import (
+    GmailUnavailable,
+    is_authorization_error,
+)
 from app.modules.email_processing.actions import (
     ARCHIVE,
     MARK_AS_READ,
@@ -75,7 +81,7 @@ AGENT_ID = "email-triage"
 
 
 def keyword_decision(result: ProcessingResult) -> TriageDecision | None:
-    """Decision from the keyword rules: the first group by priority, left in the inbox.
+    """Decision from the keyword rules: the first group by priority.
 
     The reasoning is logged, so it says which kind of signal matched and
     where, never its value (a sender signal is the sender of the email); the
@@ -133,30 +139,39 @@ class TriagePlanner:
         category = await self._categories.resolve(decision.category)
         problem = self._review_reason(decision, category)
         if problem is not None:
-            return TriagePlan(
-                gmail_id,
-                decision,
-                category,
-                await self._labels.plan(add_label(self._review_label)),
-                review_reason=problem,
+            return await self.plan_review(
+                gmail_id, problem, decision=decision, category=category
             )
         changes = [add_label(category)] if category else []
         if decision.mark_as_read:
             changes.append(MARK_AS_READ)
-        changes.append(self._placement(decision.action))
-        return TriagePlan(
-            gmail_id, decision, category, await self._labels.plan(*changes)
-        )
+        changes.append(self._destination(decision.action))
+        return TriagePlan(gmail_id, decision, category, await self._file(*changes))
 
-    async def plan_review(self, gmail_id: str, error: str) -> TriagePlan:
-        """The email could not be classified: only the review label."""
+    async def plan_review(
+        self,
+        gmail_id: str,
+        reason: str,
+        *,
+        decision: TriageDecision | None = None,
+        category: str | None = None,
+    ) -> TriagePlan:
+        """Not classified, or not reliably: only the review label."""
         return TriagePlan(
             gmail_id,
-            None,
-            None,
-            await self._labels.plan(add_label(self._review_label)),
-            review_reason=error,
+            decision,
+            category,
+            await self._file(add_label(self._review_label)),
+            review_reason=reason,
         )
+
+    async def _file(self, *changes: LabelChange) -> LabelPlan:
+        """The inbox policy, in this single place: every triaged email leaves it.
+
+        The callers always give a label to add, so no email is archived
+        without one.
+        """
+        return await self._labels.plan(*changes, ARCHIVE)
 
     def _review_reason(
         self, decision: TriageDecision, category: str | None
@@ -165,16 +180,17 @@ class TriagePlanner:
             return f"confidence {decision.confidence:.2f} < {self._min_confidence:.2f}"
         if decision.category and category is None:
             return f"unknown category {decision.category!r}"
-        if category is None and decision.action == TriageAction.KEEP:
-            return "no category and no action"
+        if category is None and decision.action in (
+            TriageAction.KEEP,
+            TriageAction.ARCHIVE,
+        ):
+            return "no category"
         return None
 
-    def _placement(self, action: TriageAction) -> LabelChange:
+    def _destination(self, action: TriageAction) -> LabelChange:
         match action:
-            case TriageAction.KEEP:
-                return LabelChange()
-            case TriageAction.ARCHIVE:
-                return ARCHIVE
+            case TriageAction.KEEP | TriageAction.ARCHIVE:
+                return LabelChange()  # its category label; see _file
             case TriageAction.SPAM:
                 return MOVE_TO_SPAM
             case TriageAction.TRASH:
@@ -228,6 +244,14 @@ class TriageExecutor:
     async def execute(self, gmail_id: str, decision: TriageDecision) -> TriageOutcome:
         return await self._run(await self._planner.plan(gmail_id, decision))
 
+    async def send_unmatched(self, gmail_id: str) -> TriageOutcome:
+        """No rule matched and there is no agent: label for review and archive."""
+        outcome = await self._run(
+            await self._planner.plan_review(gmail_id, "no keyword rule matched")
+        )
+        log.info("triage.no_match", status=outcome.status, dry_run=self.dry_run)
+        return outcome
+
     async def flag_for_review(self, gmail_id: str, error: str) -> TriageOutcome:
         outcome = await self._run(await self._planner.plan_review(gmail_id, error))
         log.warning(
@@ -246,6 +270,8 @@ class TriageExecutor:
             error = plan.review_reason
             status = self._status(plan)
         except DomainError as exc:  # Gmail failed while writing: keep the plan
+            if is_authorization_error(exc) or isinstance(exc, GmailUnavailable):
+                raise  # maybe not this email's problem: the run decides
             log.exception("triage.apply.failed", gmail_id=plan.gmail_id)
             change, error, status = plan.labels.change, exc.message, TriageStatus.FAILED
 
@@ -289,7 +315,7 @@ class TriageExecutor:
 
 
 class EmailTriagePipeline:
-    """Without `agent` (keyword-only mode), unmatched emails are `no_match`."""
+    """Without `agent` (keyword-only mode), unmatched emails go to review."""
 
     def __init__(
         self,
@@ -319,12 +345,7 @@ class EmailTriagePipeline:
                     update={"classification": _best(result.classifications)}
                 )
             if self._agent is None:
-                log.info("triage.no_match", dry_run=self.dry_run)
-                return TriageOutcome(
-                    gmail_id=email.gmail_id,
-                    status=TriageStatus.NO_MATCH,
-                    dry_run=self.dry_run,
-                )
+                return await self._executor.send_unmatched(email.gmail_id)
             async with self._semaphore:
                 return await self._classify_with_agent(
                     self._agent, email.gmail_id, user_id

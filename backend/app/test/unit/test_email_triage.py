@@ -5,12 +5,17 @@ from claude_agent_sdk import ResultMessage
 
 from app.integrations.claude_agent.exceptions import ClaudeAgentUnavailable
 from app.integrations.gmail.client import GmailClient
+from app.integrations.gmail.exceptions import GmailApiError
 from app.modules.email_processing.actions import GmailActions, LabelChange
 from app.modules.email_processing.agent import _parse
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
 from app.modules.email_processing.exceptions import AgentClassificationError
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
-from app.modules.email_processing.schemas import DecisionSource, TriageAction
+from app.modules.email_processing.schemas import (
+    DecisionSource,
+    TriageAction,
+    TriageStatus,
+)
 from app.modules.email_processing.service import EmailProcessingService
 from app.modules.email_processing.triage_tools import build_triage_tools
 from app.test.unit.fakes import (
@@ -91,6 +96,7 @@ async def test_executor_spam_without_category(gmail: FakeGmail, rules: Rules) ->
         {"category": "invoice", "action": TriageAction.TRASH, "confidence": 0.5},
         {"category": "made-up", "action": TriageAction.ARCHIVE},
         {"category": None, "action": TriageAction.KEEP},
+        {"category": None, "action": TriageAction.ARCHIVE},  # never without a label
     ],
 )
 async def test_executor_sends_doubtful_decisions_to_review(
@@ -98,8 +104,29 @@ async def test_executor_sends_doubtful_decisions_to_review(
 ) -> None:
     executor = triage_executor(gmail, rules)
     outcome = await executor.execute("m1", decision(**bad))
-    assert gmail.last_change() == ({REVIEW}, set())
+    assert gmail.last_change() == ({REVIEW}, {"INBOX"})
     assert outcome.needs_review and outcome.error
+
+
+async def test_agent_keep_means_label_and_archive(
+    gmail: FakeGmail, rules: Rules
+) -> None:
+    executor = triage_executor(gmail, rules)
+    await executor.execute("m1", decision(category="invoice", action=TriageAction.KEEP))
+    assert gmail.last_change() == ({"invoice"}, {"INBOX"})
+
+
+async def test_nothing_is_archived_if_its_label_is_not_available(
+    gmail: FakeGmail, rules: Rules
+) -> None:
+    async def conflict(name: str) -> dict[str, Any]:
+        raise GmailApiError(409, "exists")  # but it never shows up in the list
+
+    gmail.create_label = conflict  # type: ignore[method-assign]
+    outcome = await triage_executor(gmail, rules).execute(
+        "m1", decision(category="invoice")
+    )
+    assert outcome.status == TriageStatus.FAILED and gmail.modified == []
 
 
 # --- Agent output -------------------------------------------------------------------
@@ -210,7 +237,7 @@ async def test_keyword_match_skips_the_agent(
     )
     assert agent.calls == []
     assert outcome.decision and outcome.decision.source == DecisionSource.KEYWORD
-    assert gmail.last_change() == ({"invoice"}, set())
+    assert gmail.last_change() == ({"invoice"}, {"INBOX"})
 
 
 async def test_unmatched_email_goes_to_the_agent(

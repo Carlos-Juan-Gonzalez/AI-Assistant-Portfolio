@@ -659,3 +659,94 @@ sí, añade workable a Procesos, no lances archivados, termina ya
 ## 2026-12-25_12-20-00 — Commit
 
 haz el commit, no separes los cambios a generator, eso es un cambio interno no muy importante
+
+## 2026-12-25_12-24-00 — Push de la rama
+
+haz push de la rama
+
+## 2026-12-25_12-28-00 — Worker de triaje: ejecución periódica e INBOX vacío
+
+Vamos a implementar el worker de triaje: una ejecución periódica que clasifica los correos nuevos y deja INBOX vacío. El agente se conectará en la siguiente tarea.
+
+Antes de escribir código, revisa el estado actual y "Pending decisions" en `CLAUDE.md`, preséntame un plan con las decisiones dudosas y espera mi aprobación.
+
+### Fuera de alcance
+
+- Conectar o llamar al agente.
+- Cambiar las reglas de keywords.
+- Activar EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS: sigue en false.
+- Añadir dependencias: el bucle se hace con asyncio.
+
+### 1. INBOX vacío
+
+En una ejecución real, todo correo procesado sale de INBOX:
+
+- Con grupo: etiqueta del grupo y archivado.
+- Sin coincidencia: etiqueta de revisión (`EMAIL_TRIAGE_REVIEW_LABEL`) y archivado. Se guarda como `needs_review` con source `none`, para que el agente pueda encontrarlos después.
+- Etiquetar y archivar van en la misma llamada `modify`. Nunca se archiva un correo sin etiqueta.
+- No se marca nada como leído.
+- Si falla un correo, se queda en INBOX.
+
+Archivar debe ser una política única del planificador, no condiciones repartidas. También se aplicará a las decisiones del agente: un `keep` suyo significará etiquetar y archivar, y `spam` y `trash` mantendrán su destino. En modo de prueba se muestran los mismos cambios sin escribir en Gmail.
+
+Cuidado con la paginación: archivar mientras se recorren las páginas de INBOX puede saltarse correos. Reúne todas las referencias de la ejecución antes de modificar nada.
+
+### 2. Estado del worker
+
+Crea con una migración nueva la tabla de estado, con una fila por tarea y modo (prueba o real). Incluye `last_successful_run`, el inicio y fin del último intento, su estado y el último error, sin datos de correos.
+
+- Primera ejecución (sin `last_successful_run`): procesa TODO el INBOX, sin límite de fecha ni de cantidad.
+- En modo de prueba también recorre todo el INBOX una vez, para que pueda revisar el resultado antes de activarlo.
+- Una prueba nunca modifica el estado real.
+- Cada ejecución lee INBOX desde `last_successful_run`, con unos minutos de solape. El historial evita repetir correos ya aplicados. No hay otro límite de cantidad.
+- Si la ejecución se interrumpe o falla Gmail, `last_successful_run` no avanza.
+- Un correo suelto que falla no bloquea el avance: se reintenta en las siguientes ejecuciones, con un máximo de intentos configurable. Al agotarlos, se queda en INBOX y se registra un aviso.
+- Si devuelvo a mano un correo antiguo a INBOX, el worker lo respeta.
+
+### 3. Bucle
+
+En `worker/main.py`:
+
+- `python -m app.worker.main` ejecuta el bucle y `--once` hace una sola pasada.
+- Intervalo configurable, 15 minutos por defecto.
+- Reutiliza `TriageService` y `worker/jobs.py`; no dupliques el triaje. Crea el motor de base de datos y el cliente HTTP una vez por proceso.
+- Pide ejecuciones reales, pero `resolve_run_mode()` sigue decidiendo: con el ajuste en false, todas son de prueba.
+- Un error, incluido un token de Gmail caducado, se registra con claridad y se reintenta en el siguiente intervalo. No tumba el proceso.
+- Con SIGTERM o SIGINT termina el correo en curso y se cierra limpiamente.
+- Nunca hay dos ejecuciones reales a la vez, tampoco si lanzo una desde la API o la consola. Propón el mecanismo, por ejemplo un advisory lock de PostgreSQL.
+
+Añade un servicio `worker` a `backend/docker-compose.yml`, con la misma imagen que la API y los volúmenes que necesite. El worker no ejecuta migraciones.
+
+### 4. Preparación para el agente
+
+- El flujo será: reglas -> agente para lo no reconocido -> revisión. Usa el punto de entrada que ya tiene el pipeline.
+- Conectar el agente no debe obligar a cambiar el bucle ni la tabla de estado.
+- No añadas interfaces vacías ni ajustes que todavía no hagan nada.
+- Indica en el plan qué faltará para conectarlo, incluido que hoy no admite el modo de prueba.
+
+### 5. Tests
+
+Cubre al menos:
+
+- Coincidencia, sin coincidencia y fallo de un correo.
+- Más de una página de INBOX sin saltarse ninguno.
+- Avance y no avance de `last_successful_run`, y un correo que llega durante la ejecución.
+- Que una prueba no toque Gmail ni el estado real.
+- Primera ejecución, reintentos, bloqueo entre ejecuciones y parada limpia.
+- La migración.
+
+Usa los fakes existentes, sin llamar a Google ni a Claude y sin esperas reales. Deben pasar pytest, ruff y mypy, y `pnpm check` si cambia la API.
+
+### 6. Documentación
+
+- Actualiza `CLAUDE.md`, los README y `.env.example`, y guarda este prompt en `prompts/` en los dos idiomas.
+- Quita de "Pending decisions" lo que quede implementado y añade como pendiente, marcado como NO implementado:
+  - El agente clasificará lo que las reglas no reconozcan y detectará spam.
+  - Tendrá un resumen de los correos más frecuentes, sacado del historial: remitentes, tipo y cantidad (por ejemplo, "12 ofertas de LinkedIn"). Sin código que espere correos concretos.
+  - Propondrá mejoras de las reglas, guardadas en base de datos, y yo las aprobaré.
+
+Al acabar, resume los cambios y dame los comandos para migrar, hacer una pasada con `--once` y ver los logs. No apliques la migración a mi base de datos ni hagas commit hasta que te lo pida.
+
+## 2026-12-25_12-32-00 — Aprobación del plan del worker
+
+Plan aprobado. La primera ejecución procesa todo el INBOX.

@@ -20,12 +20,15 @@ from app.modules.email_processing.triage_service import (
     resolve_run_mode,
 )
 from app.test.unit.fakes import (
+    REVIEW,
     FakeGmail,
     FakeResultRepository,
     FakeRuleRepository,
+    FakeRunLock,
     WriteForbiddenGmail,
     as_result_repository,
     as_rule_repository,
+    as_run_lock,
     decision,
     email,
     pipeline,
@@ -48,11 +51,13 @@ def service(
     apply: bool,
     rules: FakeRuleRepository | None = None,
     results: FakeResultRepository | None = None,
+    lock: FakeRunLock | None = None,
 ) -> TriageService:
     return TriageService(
         gmail=cast(GmailClient, gmail),
         rules=as_rule_repository(rules or FakeRuleRepository([INVOICE])),
         results=as_result_repository(results or FakeResultRepository()),
+        lock=as_run_lock(lock or FakeRunLock()),
         config=config(apply=apply),
     )
 
@@ -140,16 +145,17 @@ async def test_keyword_match_in_dry_run_plans_without_writing() -> None:
     assert outcome.decision and outcome.decision.source == DecisionSource.KEYWORD
     assert outcome.classification and outcome.classification.rule_id == 1
     assert outcome.added_labels == ["invoice"]
+    assert outcome.removed_labels == ["INBOX"]
 
 
-async def test_keyword_only_no_match_touches_nothing() -> None:
-    gmail = WriteForbiddenGmail()
+async def test_keyword_only_no_match_goes_to_review() -> None:
+    gmail = FakeGmail()
     outcome = await pipeline(None, gmail, [INVOICE], dry_run=False).triage(
         email("m1", "Hola", "¿qué tal?"), user_id="me"
     )
-    assert gmail.write_attempts == []
-    assert outcome.status == TriageStatus.NO_MATCH
-    assert outcome.added_labels == [] and outcome.decision is None
+    assert gmail.last_change() == ({REVIEW}, {"INBOX"})  # still unread
+    assert len(gmail.modified) == 1
+    assert outcome.status == TriageStatus.NEEDS_REVIEW and outcome.decision is None
 
 
 async def test_setting_false_forces_dry_run_even_if_a_real_run_is_requested() -> None:
@@ -162,7 +168,7 @@ async def test_setting_false_forces_dry_run_even_if_a_real_run_is_requested() ->
     assert report.dry_run and report.dry_run_forced and not report.requested_dry_run
     assert [r.status for r in report.results] == [
         TriageStatus.DRY_RUN,
-        TriageStatus.NO_MATCH,
+        TriageStatus.NEEDS_REVIEW,
     ]
     assert all(row.dry_run for row in results.rows)
     assert report.results[0].added_labels == ["invoice"]
@@ -183,12 +189,11 @@ async def test_real_run_applies_when_the_setting_allows_it() -> None:
     assert not report.dry_run
     assert [r.status for r in report.results] == [
         TriageStatus.APPLIED,
-        TriageStatus.NO_MATCH,
+        TriageStatus.NEEDS_REVIEW,
     ]
-    assert gmail.created == ["invoice"]
-    assert [gmail_id for gmail_id, _, _ in gmail.modified] == [
-        "m1"
-    ]  # no_match: untouched
+    assert gmail.inbox() == set() and len(gmail.modified) == 2
+    assert gmail.label_names("m1") == {"invoice", "UNREAD"}  # never marked as read
+    assert gmail.label_names("m2") == {REVIEW, "UNREAD"}
     assert report.results[0].source == DecisionSource.KEYWORD
     assert report.results[1].source == DecisionSource.NONE
 
@@ -204,15 +209,17 @@ async def test_applied_emails_are_skipped_and_dry_runs_block_nothing() -> None:
     second = await service(gmail, apply=False, results=results).run()  # dry again
     assert first.summary.processed == second.summary.processed == 2
 
-    await service(gmail, apply=True, results=results).run(dry_run=False)  # m1 applied
+    await service(gmail, apply=True, results=results).run(dry_run=False)  # both applied
+    for message in gmail.messages.values():  # the user moves them back
+        message["labelIds"].append("INBOX")
     after = await service(gmail, apply=True, results=results).run(dry_run=False)
-    assert after.skipped_gmail_ids == ["m1"]
+    assert after.skipped_gmail_ids == ["m1", "m2"]
     assert after.summary.model_dump() == {
         "examined": 2,
-        "processed": 1,
-        "skipped": 1,
+        "processed": 0,
+        "skipped": 2,
         "matched": 0,
-        "no_match": 1,
+        "no_match": 0,
         "failed": 0,
     }
 
@@ -228,6 +235,8 @@ async def test_limit_counts_processed_emails_not_examined_references() -> None:
     )
     results = FakeResultRepository()
     await service(gmail, apply=True, results=results).run(limit=2, dry_run=False)
+    for id in ("m1", "m2"):  # back in INBOX by hand
+        gmail.messages[id]["labelIds"].append("INBOX")
 
     report = await service(gmail, apply=True, results=results).run(
         limit=2, dry_run=False
@@ -280,7 +289,7 @@ async def test_rule_changes_during_a_run_do_not_affect_it() -> None:
     report = await service(gmail, apply=False, rules=rules).run()
     assert [r.status for r in report.results] == [
         TriageStatus.DRY_RUN,
-        TriageStatus.NO_MATCH,
+        TriageStatus.NEEDS_REVIEW,
     ]
     assert rules.loads == 1
 

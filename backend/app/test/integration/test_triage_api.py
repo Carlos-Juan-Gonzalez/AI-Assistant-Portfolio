@@ -60,7 +60,9 @@ async def test_default_run_is_dry_and_only_reads_gmail(
     ]
     assert first["rule_group_id"] is not None and first["run_id"] is None
     assert first["sender"] == "Sender <sender@example.com>"
-    assert second["status"] == "no_match" and second["source"] == "none"
+    assert second["status"] == "needs_review" and second["source"] == "none"
+    assert second["added_labels"] == ["Assistant/Review"]
+    assert first["removed_labels"] == second["removed_labels"] == ["INBOX"]
     assert gmail.writes == []
 
 
@@ -88,13 +90,15 @@ async def test_real_run_applies_and_later_runs_skip_applied_emails(
         await seed(client, gmail)
         report = (await client.post(RUN, json={"dry_run": False})).json()
         assert report["dry_run"] is False
-        assert [r["status"] for r in report["results"]] == ["applied", "no_match"]
-        assert [name for name, _ in gmail.writes] == ["create_label", "modify_labels"]
-        assert "Label_3" in gmail.messages["m1"]["labelIds"]
+        assert [r["status"] for r in report["results"]] == ["applied", "needs_review"]
+        assert [name for name, _ in gmail.writes].count("modify_labels") == 2
+        for id in ("m1", "m2"):
+            assert "INBOX" not in gmail.messages[id]["labelIds"]
+            gmail.messages[id]["labelIds"].append("INBOX")  # moved back by hand
 
         again = (await client.post(RUN, json={"dry_run": False})).json()
-        assert again["skipped_gmail_ids"] == ["m1"]
-        assert again["summary"]["processed"] == 1 and again["summary"]["examined"] == 2
+        assert again["skipped_gmail_ids"] == ["m1", "m2"]
+        assert again["summary"]["processed"] == 0 and again["summary"]["examined"] == 2
 
         reprocessed = (
             await client.post(RUN, json={"dry_run": True, "reprocess": True})
@@ -118,7 +122,7 @@ async def test_results_filters_pagination_and_detail(
     assert page["total"] == 4 and len(page["items"]) == 3 and page["offset"] == 0
     assert page["items"][0]["id"] > page["items"][1]["id"]  # newest first
 
-    by_status = (await client.get(RESULTS, params={"status": "no_match"})).json()
+    by_status = (await client.get(RESULTS, params={"status": "needs_review"})).json()
     assert {r["gmail_id"] for r in by_status["items"]} == {"m2"}
     by_group = (await client.get(RESULTS, params={"category": "INVOICE"})).json()
     assert by_group["total"] == 2

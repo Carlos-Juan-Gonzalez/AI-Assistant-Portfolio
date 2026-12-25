@@ -657,3 +657,94 @@ yes, add workable to Procesos, do not run it on archived emails, finish now
 ## 2026-12-25_12-20-00 — Commit
 
 make the commit, do not separate the generator changes, that is an internal change and not very important
+
+## 2026-12-25_12-24-00 — Push the branch
+
+push the branch
+
+## 2026-12-25_12-28-00 — Triage worker: periodic run and empty INBOX
+
+Let's implement the triage worker: a periodic run that classifies the new emails and leaves INBOX empty. The agent will be connected in the next task.
+
+Before writing code, review the current state and "Pending decisions" in `CLAUDE.md`, show me a plan with the doubtful decisions and wait for my approval.
+
+### Out of scope
+
+- Connecting or calling the agent.
+- Changing the keyword rules.
+- Turning on EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS: it stays false.
+- Adding dependencies: the loop is done with asyncio.
+
+### 1. Empty INBOX
+
+In a real run, every processed email leaves INBOX:
+
+- With a group: label of the group and archived.
+- Without a match: review label (`EMAIL_TRIAGE_REVIEW_LABEL`) and archived. It is stored as `needs_review` with source `none`, so that the agent can find them later.
+- Labelling and archiving go in the same `modify` call. An email is never archived without a label.
+- Nothing is marked as read.
+- If an email fails, it stays in INBOX.
+
+Archiving must be a single policy of the planner, not scattered conditions. It will also apply to the agent's decisions: its `keep` will mean label and archive, and `spam` and `trash` will keep their destination. In test mode the same changes are shown without writing to Gmail.
+
+Careful with pagination: archiving while going through the pages of INBOX can skip emails. Collect all the references of the run before modifying anything.
+
+### 2. Worker state
+
+Create the state table with a new migration, with one row per task and mode (test or real). Include `last_successful_run`, the start and end of the last attempt, its status and the last error, without email data.
+
+- First run (no `last_successful_run`): it processes the WHOLE INBOX, without date or quantity limit.
+- In test mode it also goes over the whole INBOX once, so that I can review the result before turning it on.
+- A test never modifies the real state.
+- Each run reads INBOX from `last_successful_run`, with a few minutes of overlap. The history avoids repeating emails already applied. There is no other quantity limit.
+- If the run is interrupted or Gmail fails, `last_successful_run` does not move forward.
+- A single email that fails does not block the progress: it is retried in the following runs, with a configurable maximum number of attempts. When they run out, it stays in INBOX and a warning is logged.
+- If I move an old email back to INBOX by hand, the worker respects it.
+
+### 3. Loop
+
+In `worker/main.py`:
+
+- `python -m app.worker.main` runs the loop and `--once` makes a single pass.
+- Configurable interval, 15 minutes by default.
+- Reuse `TriageService` and `worker/jobs.py`; do not duplicate the triage. Create the database engine and the HTTP client once per process.
+- It asks for real runs, but `resolve_run_mode()` still decides: with the setting at false, all of them are tests.
+- An error, including an expired Gmail token, is logged clearly and retried in the next interval. It does not bring the process down.
+- With SIGTERM or SIGINT it finishes the email in progress and closes cleanly.
+- There are never two real runs at the same time, not even if I launch one from the API or the console. Propose the mechanism, for example a PostgreSQL advisory lock.
+
+Add a `worker` service to `backend/docker-compose.yml`, with the same image as the API and the volumes it needs. The worker does not run migrations.
+
+### 4. Preparation for the agent
+
+- The flow will be: rules -> agent for what is not recognised -> review. Use the entry point the pipeline already has.
+- Connecting the agent must not require changing the loop or the state table.
+- Do not add empty interfaces or settings that do nothing yet.
+- Say in the plan what will be missing to connect it, including that today it does not support test mode.
+
+### 5. Tests
+
+Cover at least:
+
+- Match, no match and failure of an email.
+- More than one page of INBOX without skipping any.
+- `last_successful_run` moving and not moving forward, and an email that arrives during the run.
+- That a test does not touch Gmail or the real state.
+- First run, retries, lock between runs and clean stop.
+- The migration.
+
+Use the existing fakes, without calling Google or Claude and without real waits. pytest, ruff and mypy must pass, and `pnpm check` if the API changes.
+
+### 6. Documentation
+
+- Update `CLAUDE.md`, the READMEs and `.env.example`, and save this prompt in `prompts/` in both languages.
+- Remove from "Pending decisions" what is implemented and add as pending, marked as NOT implemented:
+  - The agent will classify what the rules do not recognise and detect spam.
+  - It will have a summary of the most frequent emails, taken from the history: senders, type and quantity (for example, "12 LinkedIn job offers"). Without code that expects specific emails.
+  - It will propose improvements to the rules, stored in the database, and I will approve them.
+
+When you finish, summarise the changes and give me the commands to migrate, make a pass with `--once` and see the logs. Do not apply the migration to my database or commit until I ask you to.
+
+## 2026-12-25_12-32-00 — Approval of the worker plan
+
+Plan approved. The first run processes the whole INBOX.

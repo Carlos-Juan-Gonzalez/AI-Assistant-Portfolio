@@ -136,10 +136,13 @@ async def test_missing_token_file_raises_not_authorized(credentials_file, token_
         await client.get_profile()
 
 
-async def test_revoked_refresh_token_raises_not_authorized(credentials_file, token_file) -> None:
+@pytest.mark.parametrize("description", [{}, {"error_description": "Token has been revoked."}])
+async def test_revoked_refresh_token_raises_not_authorized(
+    credentials_file, token_file, description
+) -> None:
     write_token(token_file, access_token=None, expires_in=timedelta(0))
     google = FakeGoogle()
-    google.refresh_response = httpx.Response(400, json={"error": "invalid_grant"})
+    google.refresh_response = httpx.Response(400, json={"error": "invalid_grant"} | description)
     client = make_client(google, credentials_file, token_file)
 
     with pytest.raises(GmailNotAuthorized):

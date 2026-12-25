@@ -4,6 +4,7 @@ name: personal-ai
 
 services:
   api:
+    image: personal-ai-backend
     build:
       context: .
       dockerfile: Dockerfile
@@ -32,6 +33,33 @@ services:
         condition: service_healthy
     networks:
       - personal-ai-network
+    restart: unless-stopped
+
+  # Periodic inbox triage (same image as the API). Dry runs while
+  # EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false. It does not run migrations.
+  worker:
+    image: personal-ai-backend
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: personal-ai-worker
+    # Python directly, not through `uv run`: it must receive SIGTERM itself.
+    command: ["/app/.venv/bin/python", "-m", "app.worker.main"]
+    env_file:
+      - .env
+    environment:
+      GMAIL_CREDENTIALS_FILE: /app/secrets/credentials.json
+      GMAIL_TOKEN_FILE: /app/secrets/token.json
+      LOG_FORMAT: json
+    volumes:
+      - ../secrets:/app/secrets
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - personal-ai-network
+    # Time to finish the emails in progress before Docker kills it.
+    stop_grace_period: 60s
     restart: unless-stopped
 
   db:

@@ -27,6 +27,7 @@ from app.db.session import create_engine_and_session_factory
 from app.integrations.gmail.client import GmailMessageRef
 from app.integrations.gmail.deps import get_gmail_client
 from app.integrations.gmail.exceptions import GmailMessageNotFound
+from app.worker import state as worker_state  # noqa: F401  # registers its table
 
 
 class FakeGmailClient:

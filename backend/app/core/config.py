@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     # results are stored with the changes they WOULD make and Gmail is only read.
     # true: runs apply their changes in Gmail unless the request asks for dry_run.
     email_triage_apply_keyword_actions: bool = False
+    # Times the worker tries an email that keeps failing before leaving it in INBOX.
+    email_triage_max_attempts: int = Field(default=3, ge=1)
+
+    # Worker loop (python -m app.worker.main): minutes between the end of one
+    # pass and the start of the next.
+    worker_triage_interval_minutes: int = Field(default=15, ge=1)
 
     @field_validator("cors_origins")
     @classmethod

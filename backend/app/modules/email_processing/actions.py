@@ -25,6 +25,7 @@ from typing import Any, Protocol
 
 from app.core.logging import get_logger
 from app.integrations.gmail.exceptions import GmailApiError
+from app.modules.email_processing.exceptions import LabelUnavailable
 
 log = get_logger(__name__)
 
@@ -204,15 +205,20 @@ class GmailWriter:
         return label
 
     async def apply(self, gmail_id: str, plan: LabelPlan) -> LabelChange:
-        """Apply the planned change in one call; missing user labels are created."""
+        """Apply the planned change in one call; missing user labels are created.
+
+        If a label is not available nothing is sent: an email must never leave
+        the inbox without its label.
+        """
         change = plan.change
         if not change:
             return change
-        add = [
-            label_id
-            for name in sorted(change.add)
-            if (label_id := await self.ensure_label(name)) is not None
-        ]
+        add: list[str] = []
+        for name in sorted(change.add):
+            label_id = await self.ensure_label(name)
+            if label_id is None:
+                raise LabelUnavailable(name)
+            add.append(label_id)
         # A label that does not exist cannot be on the message: nothing to remove.
         remove = [
             label_id
