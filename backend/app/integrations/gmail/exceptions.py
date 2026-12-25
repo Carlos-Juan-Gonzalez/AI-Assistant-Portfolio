@@ -23,6 +23,13 @@ class GmailApiError(GmailError):
         self.status_code = status_code
 
 
+def is_authorization_error(exc: BaseException) -> bool:
+    """No call will work until the access to Gmail is fixed."""
+    return isinstance(exc, GmailNotAuthorized | GmailAuthError) or (
+        isinstance(exc, GmailApiError) and exc.status_code == 401
+    )
+
+
 class GmailMessageNotFound(NotFoundError):
     def __init__(self, message_id: str) -> None:
         super().__init__(f"Gmail message {message_id!r} not found")

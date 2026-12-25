@@ -74,6 +74,35 @@ class InvalidKeywordGroup(DomainError):
     """The group would break a rule (reserved label, active without signals...)."""
 
 
+# --- Triage runs -----------------------------------------------------------------------
+
+
+class LabelUnavailable(DomainError):
+    """A label could not be found or created: the email must not be archived."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(f"Gmail label {label!r} could not be found or created")
+        self.label = label
+
+
+class TriageAlreadyRunning(ConflictError):
+    """Another process holds the lock of real runs."""
+
+    def __init__(self) -> None:
+        super().__init__("Another real triage run is in progress")
+
+
+class TriageInterrupted(DomainError):
+    """The run was asked to stop before processing every email."""
+
+    def __init__(self, processed: int, pending: int) -> None:
+        super().__init__(
+            f"Triage stopped after {processed} emails; {pending} were not processed"
+        )
+        self.processed = processed
+        self.pending = pending
+
+
 # --- Triage results --------------------------------------------------------------------
 
 

@@ -12,11 +12,14 @@ worker); review the results with GET /api/v1/triage/results or /dev/triage.
 
 import argparse
 import asyncio
+import sys
 
+from app.core.exceptions import DomainError
 from app.core.logging import get_logger, setup_logging
 from app.worker.jobs import run_email_triage
 
-log = get_logger(__name__)
+# Not __name__: it is "__main__" here, outside the worker log channel.
+log = get_logger("app.worker.run_triage")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -48,13 +51,19 @@ def _parse_args() -> argparse.Namespace:
 
 
 async def _main(args: argparse.Namespace) -> None:
-    report = await run_email_triage(
-        limit=args.limit,
-        query=args.query,
-        labels=args.labels or ["INBOX"],
-        dry_run=not args.apply,
-        reprocess=args.reprocess,
-    )
+    try:
+        report = await run_email_triage(
+            limit=args.limit,
+            query=args.query,
+            labels=args.labels or ["INBOX"],
+            dry_run=not args.apply,
+            reprocess=args.reprocess,
+        )
+    except DomainError as exc:  # another real run in progress, Gmail down...
+        log.error(
+            "worker.triage.failed", error_type=type(exc).__name__, error=exc.message
+        )
+        sys.exit(1)
     log.info(
         "worker.triage.finished",
         batch_id=report.batch_id,

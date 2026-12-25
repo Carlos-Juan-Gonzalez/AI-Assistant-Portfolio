@@ -19,6 +19,7 @@ from app.modules.email_processing.repository import (
     TriageResultRepository,
 )
 from app.modules.email_processing.rules.store import KeywordProposalStore
+from app.modules.email_processing.run_lock import TriageRunLock
 from app.modules.email_processing.service import KeywordRulesService
 from app.modules.email_processing.triage_service import TriageService
 
@@ -66,6 +67,7 @@ def build_triage_service(
         gmail=gmail,
         rules=KeywordRuleRepository(session_factory),
         results=TriageResultRepository(session_factory),
+        lock=TriageRunLock(session_factory),
         config=config,
     )
 

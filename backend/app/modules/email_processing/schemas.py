@@ -119,7 +119,8 @@ class ProcessingResult(BaseModel):
 class TriageAction(StrEnum):
     """Where the email ends up after being labelled."""
 
-    KEEP = "keep"  # stays in the inbox
+    # Every triaged email leaves the inbox: both mean "its label and archived".
+    KEEP = "keep"
     ARCHIVE = "archive"
     SPAM = "spam"
     TRASH = "trash"  # pending-trash label; the user confirms the real deletion
@@ -136,8 +137,9 @@ class TriageStatus(StrEnum):
 
     APPLIED = "applied"  # changes written to Gmail
     DRY_RUN = "dry_run"  # decision taken; the changes were only planned
-    NO_MATCH = "no_match"  # keyword-only mode: no rule matched, nothing to do
-    NEEDS_REVIEW = "needs_review"  # only the review label (agent mode)
+    # Only in old rows: unmatched emails are now `needs_review`, source `none`.
+    NO_MATCH = "no_match"
+    NEEDS_REVIEW = "needs_review"  # only the review label, and archived
     FAILED = "failed"  # reading, classifying or applying failed
 
 
@@ -319,9 +321,9 @@ class TriageRunRequest(BaseModel):
 class TriageRunSummary(BaseModel):
     examined: int = 0  # message references read from Gmail
     processed: int = 0  # matched + no_match + failed (what `limit` counts)
-    skipped: int = 0  # already applied in Gmail; not stored, not counted by `limit`
+    skipped: int = 0  # already applied, or gone from the label; not stored
     matched: int = 0
-    no_match: int = 0
+    no_match: int = 0  # sent to review: no rule matched
     failed: int = 0
 
 

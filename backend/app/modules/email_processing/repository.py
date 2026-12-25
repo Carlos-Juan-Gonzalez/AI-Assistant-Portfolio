@@ -283,6 +283,39 @@ class TriageResultRepository(BaseRepository[TriageResult]):
         async with self._session_factory() as session:
             return set((await session.scalars(stmt)).all())
 
+    async def settled_gmail_ids(
+        self, gmail_ids: Collection[str], *, dry_run: bool
+    ) -> set[str]:
+        """The given emails that a worker pass of this mode has nothing left to do with."""
+        if not dry_run:
+            return await self.applied_gmail_ids(gmail_ids)
+        if not gmail_ids:
+            return set()
+        stmt = select(TriageResult.gmail_id).where(
+            TriageResult.gmail_id.in_(list(gmail_ids)),
+            TriageResult.dry_run.is_(True),
+            TriageResult.status != TriageStatus.FAILED.value,
+        )
+        async with self._session_factory() as session:
+            return set((await session.scalars(stmt)).all())
+
+    async def failed_attempts(self, *, dry_run: bool) -> dict[str, int]:
+        """Failures per email in this mode, only of emails still not settled."""
+        failed = (
+            select(TriageResult.gmail_id, func.count().label("attempts"))
+            .where(
+                TriageResult.dry_run.is_(dry_run),
+                TriageResult.status == TriageStatus.FAILED.value,
+            )
+            .group_by(TriageResult.gmail_id)
+        )
+        async with self._session_factory() as session:
+            attempts = {
+                row.gmail_id: row.attempts for row in await session.execute(failed)
+            }
+        settled = await self.settled_gmail_ids(attempts, dry_run=dry_run)
+        return {id: count for id, count in attempts.items() if id not in settled}
+
     async def search(
         self, filters: TriageResultFilters, *, offset: int = 0, limit: int = 50
     ) -> tuple[Sequence[TriageResult], int]:

@@ -10,9 +10,9 @@ is a monorepo for the web client (and, later, desktop and mobile clients).
 > can be run**: keyword rules live in PostgreSQL and are managed through the
 > API, runs are dry runs by default (Gmail is only read) and every result is
 > stored in a history you can query or review on a development page. The
-> classification agent exists but is **not connected** to the runs yet. `auth`
-> is a placeholder and the background `worker` only has the triage job (no
-> loop or scheduling). The web frontend has its structure (layout, theme,
+> classification agent exists but is **not connected** to the runs yet. A
+> background **worker** triages the new emails periodically and, once enabled,
+> leaves the inbox empty. `auth` is a placeholder. The web frontend has its structure (layout, theme,
 > i18n, routes, role preparation) but no content, chat or auth yet; see
 > [frontend/README.md](frontend/README.md).
 
@@ -47,7 +47,7 @@ is a monorepo for the web client (and, later, desktop and mobile clients).
 │   │   │   ├── email_processing/ # keyword rules (DB) + classifier, triage plan/apply, run use case,
 │   │   │   │                     #   triage_results history, API routers, dev page, agent (not wired)
 │   │   │   └── auth/             # work in progress
-│   │   ├── worker/               # triage job (jobs.py) + manual command (run_triage.py); no loop yet
+│   │   ├── worker/               # triage worker: loop (main.py), jobs, state, manual command (run_triage.py)
 │   │   ├── alembic/              # migrations
 │   │   └── test/
 │   │       ├── unit/             # no infrastructure: fakes for Gmail and the agent
@@ -108,9 +108,10 @@ in `app/api/errors.py` (404, 409, 502).
 2. **One snapshot per run.** A run loads the active rules once and classifies
    every email with them; rule changes during a run apply to the next one.
 3. **Keyword-only mode.** If several groups match, the first by priority is
-   the decision, however many signals the others have (the email stays in the
-   inbox). No match → the email is recorded as `no_match`:
-   no agent, no review label, Gmail untouched.
+   the decision, however many signals the others have. No match → the email goes
+   to review (`Assistant/Review` label, `needs_review` with source `none`).
+   **Every triaged email leaves the inbox**, labelled and archived in the same
+   call and never marked as read; one that fails stays there.
 4. **Plan, then apply.** Every decision becomes a plan (labels to add and
    remove, labels that would have to be created) computed by reading Gmail
    only. Only real runs build the component that writes it to Gmail (one
@@ -123,17 +124,18 @@ in `app/api/errors.py` (404, 409, 502).
    built and everything gets a read-only Gmail adapter.
 6. **History (`triage_results`)**: one row per email and run, with the email
    (id, thread, sender, subject, date), decision source (`keyword`, `agent`,
-   `none`), status (`applied`, `dry_run`, `no_match`, `needs_review`,
+   `none`), status (`applied`, `dry_run`, `needs_review`,
    `failed`), group, matched signals and where they were found
    (sender, subject or body), score, action, confidence, reasoning,
    the labels added/removed (or that would be, in a dry run), labels to create,
    `batch_id`, `run_id` (agent runs, empty for now) and error.
 7. **Processed emails.** An email that already has a real `applied` (or
-   `needs_review`) result is skipped by later runs; dry runs and `no_match`
-   block nothing, so a test can be repeated after changing the rules.
-   `reprocess` includes them again. `limit` is the maximum number of emails
+   `needs_review`) result is skipped by later runs; dry runs block nothing,
+   so a test can be repeated after changing the rules. `reprocess` includes them again. `limit` is the maximum number of emails
    **processed**: skipped emails do not count, and references keep being read
    until `limit` emails are processed or Gmail has no more.
+8. **One real run at a time**, whoever starts it (worker, API or console): a
+   PostgreSQL advisory lock. The API answers 409 if it is taken.
 
 With the agent (not wired yet), unmatched emails go to the classification
 agent, which returns a structured decision (category, action keep / archive /
@@ -301,8 +303,8 @@ curl "http://localhost:8000/api/v1/triage/results?status=dry_run&limit=20"
 ```
 
 The run summary counts: `examined` (references read from Gmail),
-`processed` (= `matched` + `no_match` + `failed`), `skipped` (already applied;
-not stored), `matched`, `no_match` and `failed`.
+`processed` (= `matched` + `no_match` + `failed`), `skipped` (already applied, or
+no longer in the inbox; not stored), `matched`, `no_match` (sent to review) and `failed`.
 
 ### Triage: development page and command
 
@@ -312,7 +314,7 @@ not stored), `matched`, `no_match` and `failed`.
   to each email in Gmail, the current keyword groups, and a button that
   launches a **dry** run with a configurable number of emails. Email content
   is escaped (untrusted input). Open <http://localhost:8000/dev/triage>.
-- **Command** (the job the future worker will reuse, `app/worker/jobs.py`):
+- **Command** for a manual run:
 
   ```bash
   cd backend
@@ -328,6 +330,35 @@ not stored), `matched`, `no_match` and `failed`.
 | --- | --- | --- |
 | `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS` | `false` | `false`: every triage run is a dry run (Gmail only read). `true`: runs apply their changes unless they ask for `dry_run`. |
 | `APP_ENV` | `development` | The dev page exists only with `development`. |
+
+### Triage worker
+
+`python -m app.worker.main` (Compose service `worker`) triages the new emails of
+the inbox every 15 minutes. It does not run migrations: run
+`alembic upgrade head` first.
+
+```bash
+cd backend
+uv run python -m app.worker.main --once     # a single pass; exit code 1 if it fails
+uv run python -m app.worker.main            # loop
+docker compose logs -f worker               # with Docker Compose
+```
+
+- The **first pass covers the whole inbox**; the next ones, what arrived since
+  the start of the last successful pass (`worker_state` table). Dry and real
+  passes keep separate states, so you can review a dry pass over the whole
+  inbox before enabling real runs. **The first real pass files the whole inbox.**
+- An email that fails is tried again in the next passes, up to a maximum; then
+  it stays in the inbox with a warning in the logs. If Gmail is not available
+  the pass fails and the next one starts from the same point.
+- Emails you move back to the inbox by hand are left alone.
+- If the Gmail authorisation expires, run the authorize command again: the
+  worker picks it up in its next pass.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WORKER_TRIAGE_INTERVAL_MINUTES` | `15` | Minutes between passes. |
+| `EMAIL_TRIAGE_MAX_ATTEMPTS` | `3` | Times an email that keeps failing is tried. |
 
 ## Development
 

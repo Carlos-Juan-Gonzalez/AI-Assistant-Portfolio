@@ -24,8 +24,9 @@ live in PostgreSQL and are managed through `/api/v1/keyword-rules`, runs are
 dry runs by default and every result goes to the `triage_results` history.
 The classification agent is built but NOT connected to the runs, and keyword
 change proposals are kept in memory (`rules/store.py`, provisional).
-`modules/auth/` is an empty placeholder; `worker/` only has the triage job and
-its command (`main.py`, the loop/scheduling, is empty). The web frontend has its structure
+The worker (`python -m app.worker.main`, Compose service `worker`) triages the
+new emails of INBOX periodically and, in real runs, leaves it empty.
+`modules/auth/` is an empty placeholder. The web frontend has its structure
 only: layout (sidebar + content + empty chat slot), theme, i18n (ES/EN),
 registry-driven routes with role preparation, empty pages, the mascot icon and
 a generated API client. Not implemented: chat (only contracts), email views,
@@ -61,6 +62,10 @@ uv run python -m app.integrations.claude_agent.check   # Claude Agent SDK connec
 uv run alembic upgrade head                            # creates keyword rules (+ seed) and triage_results
 uv run python -m app.worker.run_triage --limit 20 [--query "newer_than:7d"] [--label INBOX] [--reprocess] [--apply]
 docker compose exec api uv run --no-sync python -m app.worker.run_triage --limit 20
+
+# Worker: whole INBOX the first time, then only what is new. Dry passes while the setting is false
+uv run python -m app.worker.main [--once]              # loop, or a single pass (exit code 1 if it fails)
+docker compose logs -f worker
 # Dev page (APP_ENV=development only): http://localhost:8000/dev/triage
 ```
 
@@ -192,7 +197,9 @@ structural change updates both.
         │   │   │                       #   LabelPlanner; GmailWriter (only writer); GmailActions
         │   │   ├── triage.py           # TriagePlanner, PlanApplier (Gmail / DryRun), TriageExecutor,
         │   │   │                       #   EmailTriagePipeline, build_triage_pipeline()
-        │   │   ├── triage_service.py   # TriageService.run() use case, resolve_run_mode(), results
+        │   │   ├── triage_service.py   # TriageService: run() (manual), run_inbox() (worker pass),
+        │   │   │                       #   resolve_run_mode(), results
+        │   │   ├── run_lock.py         # TriageRunLock: one real run at a time (advisory lock)
         │   │   ├── router.py           # /keyword-rules and /triage routers
         │   │   ├── deps.py             # build_*/get_* service wiring (API and worker)
         │   │   ├── dev_page.py         # GET /dev/triage HTML page (development only)
@@ -200,8 +207,9 @@ structural change updates both.
         │   │   ├── triage_tools.py     # agent tools: read tools + action tools, scoped by gmail_id
         │   │   └── agent.py            # EmailClassificationAgent (structured output, not wired)
         │   └── auth/           # placeholder (empty files + README)
-        ├── worker/             # jobs.py: run_email_triage(); run_triage.py: CLI;
-        │                       #   main.py empty (no loop/scheduling yet) + README
+        ├── worker/             # main.py: loop (--once, signals); jobs.py: run_inbox_triage(),
+        │                       #   run_email_triage(); state.py: WorkerState + repository;
+        │                       #   run_triage.py: CLI for manual runs; README
         ├── alembic/            # migrations
         └── test/
             ├── unit/           # conftest.py (fixtures), fakes.py (FakeGmail, WriteForbiddenGmail,
@@ -264,18 +272,23 @@ structural change updates both.
   provisional); `approve()` applies them to the database in one transaction.
 - **Triage pipeline** (`triage.py`): keyword rules first (first group by
   priority, no agent call). Without an agent (keyword-only mode, the only one wired) an
-  unmatched email is `no_match`: no review label, nothing planned. With an
+  unmatched email goes to review: `needs_review` with source `none`. With an
   agent, `EmailClassificationAgent` returns a structured `AgentClassification`
   (category, action keep/archive/spam/trash, mark_as_read, confidence,
   reasoning). `TriagePlanner` turns any decision into a `TriagePlan` reading
   Gmail only (labels to add/remove/create); a `PlanApplier` executes it:
   `GmailPlanApplier` (one `modify` call through `GmailWriter`, the only class
   that writes) or `DryRunApplier` (returns the plan). Low confidence, unknown
-  category, or agent failure -> only the review label. "Trash" =
+  category, or agent failure -> only the review label. **Inbox policy:** every
+  plan takes the email out of INBOX, always with a label and in the same
+  `modify` call. It lives only in `TriagePlanner._file()`: `keep` and
+  `archive` both mean "label and archive"; never add archive conditions
+  elsewhere. If a label is not available the email fails and stays. "Trash" =
   pending-trash user label (`EMAIL_TRIAGE_TRASH_LABEL`), never Gmail's trash.
-- **Triage runs** (`triage_service.py`, `TriageService.run(limit, query,
-  labels, dry_run, reprocess)`), shared by the API, the dev page and the
-  worker job:
+- **Triage runs** (`triage_service.py`): `run(limit, query, labels, dry_run,
+  reprocess)` for the API, the dev page and the `run_triage` command, and
+  `run_inbox(since, stop, on_started)` for the worker. Both share the same
+  steps:
   - The mode is decided once, in `resolve_run_mode()`:
     `EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=false` (default) forces a dry run
     whatever the request asks (`dry_run_forced` in the response); `true` lets
@@ -286,20 +299,42 @@ structural change updates both.
   - Each run loads one immutable snapshot of the active rules
     (`list_active_rules()`); rule changes during a run apply to the next one.
   - Processed = has a real (`dry_run=false`) `applied` or `needs_review`
-    result: skipped unless `reprocess`; dry runs and `no_match` block
-    nothing. Skipped emails are not stored and do not count towards `limit`,
-    the maximum number of emails processed; references are read in chunks
-    until the limit is reached or Gmail has no more.
+    result: skipped unless `reprocess`; dry runs block nothing. Skipped
+    emails are not stored and do not count towards `limit`, the maximum
+    number of emails processed. Every reference is collected BEFORE modifying
+    anything: archiving while the pages are read would skip emails.
+  - Real runs hold `TriageRunLock` (advisory lock in an open transaction,
+    released if the process dies); a second one raises `TriageAlreadyRunning`
+    (409).
+  - A failing email is stored as `failed` and stays in INBOX. If Gmail
+    (`_gmail_is_down()`) or the database is not available, the run stops and
+    raises, without spending attempts. An email that left the label meanwhile
+    is not touched.
   - Each email is read, classified, planned/applied and stored in
     `triage_results` right away (one row per email and run: history), so a
     real run that stops halfway still records what it wrote. Statuses:
-    `applied`, `dry_run`, `no_match`, `needs_review`, `failed`; sources:
+    `applied`, `dry_run`, `needs_review`, `failed` (`no_match` only in old
+    rows); sources:
     `keyword`, `agent`, `none`; `run_id` is set only for agent runs.
   - `matched_keywords` says which signals of the winning group matched and
     where (`field`: `sender`, `subject`, `body`; `type`, `strength`, `count`).
     Rows from before signals have no type nor strength (`null` in the API).
     `rule_group_id` is a historical id without foreign key: it survives the
     deletion of the group.
+- **Worker** (`app/worker`): `main.py` runs `jobs.run_inbox_triage()` every
+  `WORKER_TRIAGE_INTERVAL_MINUTES`, with one engine and one HTTP client per
+  process and a new Gmail client per pass (so a new token.json is picked up).
+  It asks for real runs; `resolve_run_mode()` decides. No error ends the
+  loop. SIGTERM/SIGINT finish the emails in progress. It never runs migrations.
+  - `worker_state` has one row per task and mode; a dry pass never touches the
+    real one. `last_successful_run` is the START of the last pass that
+    finished well and never goes back; interrupted or failed passes do not
+    move it. `last_error` must never carry email data.
+  - Without `last_successful_run` a pass covers the whole INBOX; then
+    `after:` that time minus `WINDOW_OVERLAP`. The history avoids repeating
+    emails (in dry passes, the ones with a dry result).
+  - Failed emails are retried from the history while they are in INBOX, up to
+    `EMAIL_TRIAGE_MAX_ATTEMPTS`; then `triage.email.given_up` is logged once.
 - **Dev page** (`dev_page.py`, `GET /dev/triage`): registered by
   `create_app()` only with `APP_ENV=development`, `include_in_schema=False`,
   plain HTML with every value escaped (email content is untrusted). Its run
@@ -379,15 +414,27 @@ structural change updates both.
 
 ## Pending decisions (NOT implemented)
 
-Agreed for the future worker loop. **None of this exists in the code**: today
-triage never archives, `worker/main.py` is empty and there is no worker state
-table. Do not document or use it as if it existed.
+Agreed for the classification agent. **None of this exists in the code**: do
+not document or use it as if it existed.
 
-- When a worker run finishes, INBOX must be empty: every email is archived
-  with the label of its category. INBOX will only hold unread emails that
-  arrived after the last run.
-- The worker state table will have a `last_successful_run` column, which marks
-  how far back to read.
+- The agent will classify what the rules do not recognise, and detect spam.
+- It will have a summary of the most frequent emails, taken from the history:
+  senders, type and quantity (e.g. "12 LinkedIn job offers"). No code that
+  expects specific emails.
+- It will propose improvements to the rules, stored in the database, and the
+  user will approve them (today proposals are in memory).
+
+Missing to connect it (`build_triage_pipeline(agent_client=...)` is the entry
+point; neither the loop nor `worker_state` should change):
+
+- Dry runs: they raise `ValueError` with an agent, because its tools are built
+  on `GmailActions`, which can write. They need a read-only version.
+- A `ClaudeAgentClient` in the worker, with its data volume, and its own log
+  file: two processes must not rotate the same `agents.jsonl`.
+- A pass over the `needs_review` results with source `none`, removing the
+  review label when they are classified.
+- To decide: what to do when Claude fails, whether the agent may mark as read,
+  and how long to wait for it on shutdown.
 
 ## Development guidelines
 
@@ -443,9 +490,13 @@ table. Do not document or use it as if it existed.
   do not pass credentials to the logger at all. Tools with private results use
   `logged_tool(..., log_result=False)`.
 - **Channels:** `channel=agent` (everything inside `agent_run`), `worker`
-  (loggers under `app.worker`), `app` (the rest). stdout gets everything
+  (loggers under `app.worker`; modules run with `python -m` must pass their
+  full name to `get_logger`), `app` (the rest). stdout gets everything
   (`LOG_FORMAT=console|json`); `LOG_DIR/agents.jsonl` gets only the agent channel.
+- **Worker:** `worker.started`, `worker.pass.finished`, `worker.pass.failed`,
+  `worker.triage.skipped` (lock taken), `worker.stopped`.
 - **Triage runs and rules:** `triage.run.started` / `triage.run.finished`
+  (`triage.run.stopped` if emails were left)
   (bound `batch_id`, requested/effective dry run, totals), `triage.result.saved`
   per stored row, `triage.planned` (dry run) or `triage.applied` per decision,
   `triage.no_match`; rule changes log `keyword_rules.group.*`,

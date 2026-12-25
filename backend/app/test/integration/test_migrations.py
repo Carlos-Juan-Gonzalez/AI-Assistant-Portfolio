@@ -6,6 +6,7 @@ real migrations: schema, seed data, existing data and downgrade.
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import (
 from app.db.base import Base
 from app.modules.email_processing.repository import KeywordRuleRepository
 from app.test.integration.conftest import TEST_DATABASE_URL, _ensure_database_exists
+from app.worker.state import WorkerRunStatus, WorkerStateRepository
 
 OLD_RULES = "7a4c2e91b3d5"  # keywords, fields and min_matches
 BACKEND_DIR = __file__.split("app")[0]
@@ -175,6 +177,29 @@ async def test_upgrade_replaces_all_the_rules_and_keeps_the_history(
     ]
     await alembic("upgrade", "head")
     assert len(await rows(engine, "SELECT id FROM keyword_rule_groups")) == 7
+
+
+async def test_worker_state(engine: AsyncEngine) -> None:
+    await alembic("upgrade", "head")
+    states = WorkerStateRepository(async_sessionmaker(engine))
+    at = datetime(2026, 12, 25, tzinfo=UTC)
+    for dry_run in (True, False, False):  # one row per task and mode
+        await states.start("t", dry_run=dry_run, at=at)
+    await states.finish("t", dry_run=False, at=at, status=WorkerRunStatus.FAILED)
+    assert await rows(
+        engine, "SELECT dry_run, last_status FROM worker_state ORDER BY dry_run"
+    ) == [
+        {"dry_run": False, "last_status": "failed"},
+        {"dry_run": True, "last_status": "running"},
+    ]
+    with pytest.raises(Exception, match="ck_worker_state_last_status_valid"):
+        await execute(engine, "UPDATE worker_state SET last_status = 'x'")
+
+    await alembic("downgrade", "c5d81f0a6b27")
+    tables = await rows(
+        engine, "SELECT tablename FROM pg_tables WHERE tablename = 'worker_state'"
+    )
+    assert tables == []
 
 
 async def test_downgrade_to_before_the_rules(engine: AsyncEngine) -> None:

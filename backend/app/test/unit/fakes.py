@@ -1,7 +1,18 @@
 """Fakes shared by the email triage and logging unit tests."""
 
 import base64
-from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+import re
+from collections import Counter
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Sequence,
+)
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -14,6 +25,7 @@ from app.modules.email_processing.actions import (
 )
 from app.modules.email_processing.agent import EmailClassificationAgent
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
+from app.modules.email_processing.exceptions import TriageAlreadyRunning
 from app.modules.email_processing.models import TriageResult
 from app.modules.email_processing.repository import (
     APPLIED_STATUSES,
@@ -21,12 +33,14 @@ from app.modules.email_processing.repository import (
     TriageResultRepository,
 )
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
+from app.modules.email_processing.run_lock import TriageRunLock
 from app.modules.email_processing.schemas import (
     DecisionSource,
     Signal,
     SignalStrength,
     SignalType,
     TriageDecision,
+    TriageStatus,
 )
 from app.modules.email_processing.service import EmailProcessingService
 from app.modules.email_processing.triage import (
@@ -96,8 +110,22 @@ class FakeGmail:
         self.created: list[str] = []
         self.reads: list[str] = []
 
-    def add(self, gmail_id: str, subject: str, body: str = "") -> None:
-        self.messages[gmail_id] = gmail_message(gmail_id, subject, body)
+    def add(
+        self,
+        gmail_id: str,
+        subject: str,
+        body: str = "",
+        received: datetime | None = None,
+    ) -> None:
+        message = gmail_message(gmail_id, subject, body)
+        message["received"] = received or datetime.now(UTC)
+        self.messages[gmail_id] = message
+
+    def inbox(self) -> set[str]:
+        return {id for id, m in self.messages.items() if "INBOX" in m["labelIds"]}
+
+    def label_names(self, gmail_id: str) -> set[str]:
+        return {self.name_of(id) for id in self.messages[gmail_id]["labelIds"]}
 
     # --- Reads ------------------------------------------------------------------------
 
@@ -112,11 +140,25 @@ class FakeGmail:
         limit: int | None = None,
         page_size: int = 100,
     ) -> AsyncIterator[GmailMessageRef]:
+        """Pages by position on the CURRENT mailbox, like Gmail: archiving
+        while iterating skips messages. Understands `after:<epoch>`."""
         wanted = set(label_ids)
-        matching = [m for m in self.messages.values() if wanted <= set(m["labelIds"])]
-        for message in matching[:limit]:
-            self.reads.append(message["id"])
-            yield GmailMessageRef.model_validate(message)
+        after = re.fullmatch(r"after:(\d+)", query or "")
+
+        def matching() -> list[dict[str, Any]]:
+            return [
+                m
+                for m in self.messages.values()
+                if wanted <= set(m["labelIds"])
+                and (not after or m["received"].timestamp() >= int(after[1]))
+            ][:limit]
+
+        position = 0
+        while page := matching()[position : position + page_size]:
+            for message in page:
+                self.reads.append(message["id"])
+                yield GmailMessageRef.model_validate(message)
+            position += page_size
 
     async def get_message(
         self, gmail_id: str, *, format: str = "full", metadata_headers: Any = ()
@@ -135,6 +177,9 @@ class FakeGmail:
         self, gmail_id: str, *, add: Any = (), remove: Any = ()
     ) -> dict[str, Any]:
         self.modified.append((gmail_id, list(add), list(remove)))
+        if (message := self.messages.get(gmail_id)) is not None:
+            kept = [id for id in message["labelIds"] if id not in set(remove)]
+            message["labelIds"] = kept + list(add)
         return {}
 
     async def trash(self, gmail_id: str) -> dict[str, Any]:
@@ -218,6 +263,55 @@ class FakeResultRepository:
             and not row.dry_run
             and row.status in {status.value for status in APPLIED_STATUSES}
         }
+
+    async def settled_gmail_ids(
+        self, gmail_ids: Collection[str], *, dry_run: bool
+    ) -> set[str]:
+        if not dry_run:
+            return await self.applied_gmail_ids(gmail_ids)
+        return {
+            row.gmail_id
+            for row in self.rows
+            if row.gmail_id in gmail_ids
+            and row.dry_run
+            and row.status != TriageStatus.FAILED
+        }
+
+    async def failed_attempts(self, *, dry_run: bool) -> dict[str, int]:
+        failed = Counter(
+            row.gmail_id
+            for row in self.rows
+            if row.dry_run == dry_run and row.status == TriageStatus.FAILED
+        )
+        settled = await self.settled_gmail_ids(failed, dry_run=dry_run)
+        return {id: count for id, count in failed.items() if id not in settled}
+
+
+class FakeRunLock:
+    """TriageRunLock in one process."""
+
+    def __init__(self) -> None:
+        self.held = False
+        self.taken = 0
+
+    @asynccontextmanager
+    async def hold(self) -> AsyncGenerator[Callable[[], Awaitable[None]]]:
+        if self.held:
+            raise TriageAlreadyRunning
+        self.held = True
+        self.taken += 1
+
+        async def ensure_held() -> None:
+            assert self.held
+
+        try:
+            yield ensure_held
+        finally:
+            self.held = False
+
+
+def as_run_lock(lock: FakeRunLock) -> TriageRunLock:
+    return cast(TriageRunLock, lock)
 
 
 def as_rule_repository(repo: FakeRuleRepository) -> KeywordRuleRepository:

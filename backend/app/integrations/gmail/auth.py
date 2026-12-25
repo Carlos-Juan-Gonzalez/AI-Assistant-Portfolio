@@ -154,7 +154,7 @@ class GmailTokenManager:
 
         if response.status_code != 200:
             error = _oauth_error(response)
-            if error == "invalid_grant":
+            if _oauth_code(response) == "invalid_grant":
                 raise GmailNotAuthorized(
                     f"The refresh token has been revoked or has expired; {AUTHORIZE_HINT}"
                 )
@@ -172,6 +172,15 @@ class GmailTokenManager:
         self._token = refreshed
         log.info("gmail.token.refreshed", expires_at=refreshed.expiry)
         return refreshed
+
+
+def _oauth_code(response: httpx.Response) -> str | None:
+    """The machine-readable code; `_oauth_error` prefers the description."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("error") if isinstance(body, dict) else None
 
 
 def _oauth_error(response: httpx.Response) -> str:
