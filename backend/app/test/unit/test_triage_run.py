@@ -9,7 +9,6 @@ from structlog.testing import capture_logs
 from app.core.config import Settings, settings
 from app.integrations.gmail.client import GmailClient
 from app.modules.email_processing import triage as triage_module
-from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.schemas import (
     DecisionSource,
     TriageAction,
@@ -30,11 +29,13 @@ from app.test.unit.fakes import (
     decision,
     email,
     pipeline,
+    rule,
+    signal,
     triage_executor,
 )
 
-INVOICE = KeywordRule(id=1, label="invoice", keywords=("factura",))
-MEETING = KeywordRule(id=2, label="meeting", keywords=("reunión",))
+INVOICE = rule("invoice", "factura", id=1)
+MEETING = rule("meeting", "reunión", id=2)
 
 
 def config(*, apply: bool) -> Settings:
@@ -304,3 +305,25 @@ async def test_run_events_carry_batch_id_and_no_email_content() -> None:
     assert {entry["gmail_id"] for entry in saved} == {"m1", "m2"}
     assert {entry["batch_id"] for entry in logs} == {report.batch_id}
     assert "secreta" not in repr(logs) and "tienda.test" not in repr(logs)
+
+
+async def test_matched_sender_is_stored_but_never_logged() -> None:
+    gmail = mailbox(m1="Asunto privado")
+    rules = FakeRuleRepository(
+        [rule("shop", signal("hola@tienda.test", type="sender"), id=1)]
+    )
+    with capture_logs(processors=[structlog.contextvars.merge_contextvars]) as logs:
+        report = await service(gmail, apply=False, rules=rules).run()
+
+    [result] = report.results
+    assert [m.model_dump(mode="json") for m in result.matched_keywords] == [
+        {
+            "keyword": "hola@tienda.test",
+            "field": "sender",
+            "count": 1,
+            "type": "sender",
+            "strength": "strong",
+        }
+    ]
+    assert result.reasoning == "keyword rule 'shop' matched: strong sender in sender"
+    assert "tienda.test" not in repr(logs) and "privado" not in repr(logs)

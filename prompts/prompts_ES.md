@@ -553,3 +553,109 @@ Respuestas a las decisiones del plan de la entrada anterior:
 ## 2026-12-21_18-04-46 — Tope de lectura del triage (worker) y commit
 
 Vale, de todas las decisiones pendientes, yo creo que la que más me escama, y es cierto, es sobre el `limit` que no tiene tope. Como esto lo va a llevar un worker que se ejecuta cada cierto tiempo, deja en memoria que el límite es hasta la última vez que se ejecutó el worker y que el worker tiene que tener en la tabla de estado del worker una columna `last_successful_run`. Y prepara el commit; yo hago el pull request.
+
+## 2026-12-23_17-32-14 — Context managers: Generator en lugar de Iterator
+
+Vale, repasa todas las funciones que estén decoradas con Context Manager y que devuelvan un iterator. La recomendación es que devuelvan un generator. Si lo ves necesario, guárdalo en CLAUDE.md para no volver a utilizar iterator como devolución de una función que esté decorada con Context Manager.
+
+## 2026-12-25_11-20-00 — Reglas de triaje desde cero: señales, prioridad y grupos nuevos
+
+Vamos a limpiar las reglas de keywords del triaje y rehacerlas desde cero. Las actuales se crearon de prueba.
+
+Antes de escribir código, revisa el estado actual, preséntame un plan con las decisiones dudosas y espera mi aprobación.
+
+### Fuera de alcance
+
+- El bucle del worker, conectar el agente y archivar correos.
+- Activar EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS: sigue en false. No se escribe nada en Gmail.
+- Añadir dependencias.
+
+### 1. Remitentes reales (solo lectura)
+
+Consulta `triage_results` en mi base de datos local y muéstrame en el plan las direcciones y los dominios más frecuentes, contando cada `gmail_id` una sola vez, con el grupo que les darías. Si hay pocos datos, dímelo y te lanzo una prueba con más correos.
+
+El repositorio es público: en migraciones, tests y documentación solo puede haber remitentes de servicios (LinkedIn, GitHub...), nunca direcciones de personas ni contenido de mis correos. No inventes direcciones: marca las que no hayas visto en los datos.
+
+### 2. Nuevo modelo de reglas
+
+Cada grupo tiene label, prioridad, estado activo y una lista de señales. Cada señal tiene:
+
+- Tipo: `sender` o `text` (palabra o frase completa).
+- Fuerza: `strong` o `weak`.
+
+Un grupo coincide si se cumple una de estas condiciones:
+
+- Hay al menos una señal fuerte en el remitente, el asunto o el cuerpo.
+- Hay una señal débil de texto en el asunto.
+- Hay al menos dos señales débiles distintas; un remitente débil cuenta como una.
+
+Remitente:
+
+- Compara la dirección real, nunca el nombre visible.
+- `a@b.com` exige la dirección exacta. `b.com` acepta ese dominio y sus subdominios, pero no `otrob.com`.
+
+Si coinciden varios grupos, gana el de mayor prioridad, no el que tenga más palabras. El orden debe ser determinista.
+
+Este modelo sustituye a `min_matches` y `fields`, salvo que veas un motivo para conservarlos. Mantén `normalize_keyword()` como única normalización del texto, la coincidencia por palabras completas y los duplicados rechazados por la base de datos. Revisa las invariantes: un grupo vacío siempre está inactivo y un grupo activo debe poder coincidir.
+
+### 3. Limpieza y grupos nuevos
+
+Crea una migración nueva, sin editar las existentes, que:
+
+- Borre TODOS los grupos y keywords actuales, incluidos los que creé por la API, como `job`.
+- Conserve íntegro el historial de `triage_results`.
+- Cargue estos grupos, por orden de prioridad:
+
+1. `Seguridad`: códigos, accesos y contraseñas. "código de verificación", "nuevo inicio de sesión", "restablecer tu contraseña", "verification code", "security alert".
+2. `Trabajo/Procesos`: mis candidaturas y entrevistas. "hemos recibido tu candidatura", "proceso de selección", "your application to", "schedule an interview".
+3. `Trabajo/Ofertas`: alertas automáticas de empleo. "nuevas ofertas de empleo", "empleos recomendados", "new jobs for you", "job alert".
+4. `Facturas`: "tu factura", "factura disponible", "recibo de pago", "payment receipt".
+5. `Compras`: "tu pedido ha sido enviado", "confirmación de pedido", "out for delivery".
+6. `Citas`: "confirmación de cita", "te ha invitado a una reunión", "invitation:".
+7. `Desarrollo`: GitHub, Google Cloud y despliegues. "pull request", "workflow run", "build failed".
+
+Las frases son ejemplos: propón en el plan la lista completa en español e inglés, separando señales fuertes y débiles. Criterios:
+
+- Prioriza frases completas y remitentes exactos.
+- `pago`, `cita`, `oferta`, `seguimiento`, `invitación` y `position` no pueden ir sueltas, solo dentro de una frase.
+- Evita textos típicos de pies de página.
+- El dominio de LinkedIn solo no basta para `Trabajo/Ofertas`: también envía mensajes e invitaciones.
+- No crees grupos de spam ni de promociones.
+
+Explica qué hace el downgrade: las reglas borradas no se recuperan. No apliques la migración a mi base de datos sin que yo lo confirme por favor.
+
+### 4. Resto del código
+
+- Adapta la API de reglas, el clasificador, `/dev/triage` y las herramientas del agente que usan las reglas, sin conectar el agente.
+- El historial debe indicar qué señal coincidió y dónde: remitente, asunto o cuerpo. Las filas antiguas deben seguir leyéndose.
+- No registres remitentes, asuntos ni cuerpos en los logs.
+- Regenera el cliente del frontend.
+
+### 5. Tests
+
+Cubre las señales fuertes y débiles, dominio frente a dirección exacta, un dominio parecido que no debe coincidir, el nombre visible falso, la prioridad entre grupos, un correo de LinkedIn que no es una oferta y la migración con grupos e historial previos. Deben pasar pytest, ruff, mypy y `pnpm check`.
+
+### 6. Documentación
+
+- Actualiza `CLAUDE.md` y `README.md`, y guarda este prompt en `prompts/` en los dos idiomas.
+- Añade a `CLAUDE.md` una sección de decisiones pendientes, marcada claramente como NO implementada:
+  - Al terminar cada ejecución del worker, INBOX debe quedar vacío: todos los correos se archivan con la etiqueta de su categoría. En INBOX solo habrá correos sin leer llegados después de la última ejecución.
+  - La tabla de estado del worker tendrá una columna `last_successful_run`, que marca hasta dónde leer.
+
+Al acabar, resume los cambios y dame los comandos para aplicar la migración y lanzar una prueba con `reprocess`. No hagas commit hasta que te lo pida.
+
+## 2026-12-25_12-00-00 — Respuestas al plan de las señales: suscripciones y respuestas de procesos
+
+Vale, aprobamos el plan del apartado 6, menos la de Postman, que es correcto. No tienes que hacer nada con ello. Me gustaría, eso sí, me he dado cuenta que del grupo de facturas tendríamos que cubrir también suscripciones y renovaciones. Si puedes hacer keywords que las tengan en cuenta. Y en trabajos / procesos hay que tener en cuenta las respuestas negativas. Quiero que también tengan en cuenta las respuestas negativas a procesos de trabajo que, pues eso, me hayan dicho, ¿no? Clásico, lamentamos no seguir con el proceso. Vamos a continuar con perfiles que se ajustan más a lo que estamos buscando, etcétera, etcétera. Y las propias actualizaciones del proceso que no ha terminado, pero que pasamos a la siguiente ronda.
+
+## 2026-12-25_12-13-00 — Aplicar la migración y probar
+
+aplica la migración y lanza la prueba con reprocess
+
+## 2026-12-25_12-17-00 — Workable en Procesos
+
+sí, añade workable a Procesos, no lances archivados, termina ya
+
+## 2026-12-25_12-20-00 — Commit
+
+haz el commit, no separes los cambios a generator, eso es un cambio interno no muy importante

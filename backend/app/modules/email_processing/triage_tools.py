@@ -39,8 +39,8 @@ TRIAGE_ACTION_TOOL_NAMES = [
     f"mcp__{TRIAGE_TOOLS_SERVER}__{name}" for name in ACTION_TOOLS
 ]
 
-# Their results carry email content: logged by size only.
-PRIVATE_RESULT_TOOLS = frozenset({"get_email_details"})
+# Their results carry email content or its sender: logged by size only.
+PRIVATE_RESULT_TOOLS = frozenset({"get_email_details", "classify_by_keywords"})
 
 # Enough to understand an email; newsletters can be far longer.
 MAX_BODY_CHARS = 12_000
@@ -132,7 +132,10 @@ def build_triage_tools(
                 return "No keyword rule matched."
             return "\n".join(
                 f"- {c.label} (score {c.score:g}): "
-                + ", ".join(f"'{m.keyword}' x{m.count} in {m.field}" for m in c.matches)
+                + ", ".join(
+                    f"{m.strength} {m.type} '{m.keyword}' x{m.count} in {m.field}"
+                    for m in c.matches
+                )
                 for c in result.classifications
             )
 

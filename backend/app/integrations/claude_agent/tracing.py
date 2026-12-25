@@ -14,7 +14,7 @@ logging pipeline), then `tool.completed` (status, duration, result summary) or
 """
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -57,7 +57,7 @@ def _elapsed_ms(start: float) -> int:
 
 
 @contextmanager
-def agent_run(agent_id: str, **context: object) -> Iterator[AgentRun]:
+def agent_run(agent_id: str, **context: object) -> Generator[AgentRun]:
     run = AgentRun(agent_id=agent_id, run_id=uuid4().hex)
     with structlog.contextvars.bound_contextvars(
         channel=LogChannel.AGENT.value, agent_id=agent_id, run_id=run.run_id, **context
@@ -92,12 +92,21 @@ def _result_text(result: dict[str, Any]) -> str:
     )
 
 
-def logged_tool(tool: SdkMcpTool[Any], *, log_result: bool = True) -> SdkMcpTool[Any]:
-    """Same tool, with its calls logged. `log_result=False` logs only the result size."""
+def logged_tool(
+    tool: SdkMcpTool[Any], *, log_result: bool = True, log_args: bool = True
+) -> SdkMcpTool[Any]:
+    """Same tool, with its calls logged.
+
+    `log_result=False` logs only the result size (errors are always logged);
+    `log_args=False` logs only the names of the arguments.
+    """
     handler = tool.handler
 
     async def logged_handler(args: Any) -> dict[str, Any]:
-        log.info("tool.called", tool=tool.name, args=args)
+        logged: dict[str, object] = (
+            {"args": args} if log_args else {"arg_names": sorted(args)}
+        )
+        log.info("tool.called", tool=tool.name, **logged)
         start = time.perf_counter()
         try:
             result = await handler(args)

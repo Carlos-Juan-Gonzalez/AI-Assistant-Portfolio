@@ -18,6 +18,8 @@ from app.modules.email_processing.deps import KeywordRulesServiceDep, TriageServ
 from app.modules.email_processing.models import KeywordRuleGroup
 from app.modules.email_processing.schemas import (
     DecisionSource,
+    SignalStrength,
+    SignalType,
     TriageResultFilters,
     TriageResultRead,
     TriageRunSummary,
@@ -87,11 +89,26 @@ def _changes(result: TriageResultRead) -> str:
     return f'<span class="tag">{_e(text)}</span>'
 
 
-def _keywords(result: TriageResultRead) -> str:
+def _matches(result: TriageResultRead) -> str:
+    # Results from before signals existed have no strength.
     return _e(
         ", ".join(
-            f"{m.keyword} ({m.field} ×{m.count})" for m in result.matched_keywords
+            f"{m.keyword} ({m.field} ×{m.count}{f', {m.strength}' if m.strength else ''})"
+            for m in result.matched_keywords
         )
+    )
+
+
+def _signals(group: KeywordRuleGroup, strength: SignalStrength) -> str:
+    return (
+        _e(
+            ", ".join(
+                f"from:{s.value}" if s.type == SignalType.SENDER else s.value
+                for s in group.signals
+                if s.strength == strength
+            )
+        )
+        or "—"
     )
 
 
@@ -109,7 +126,7 @@ def _results_table(results: Sequence[TriageResultRead]) -> str:
             f"{_e(r.subject or '(no subject)')}</a></td>"
             f'<td class="status-{_e(r.status)}">{_e(r.status)}</td>'
             f"<td>{_e(r.category)}</td>"
-            f"<td>{_keywords(r)}</td>"
+            f"<td>{_matches(r)}</td>"
             f"<td>{_changes(r)}</td>"
             f"<td>{'yes' if r.dry_run else 'no'}</td>"
             f'<td class="muted">{_e(r.error)}</td>'
@@ -117,7 +134,7 @@ def _results_table(results: Sequence[TriageResultRead]) -> str:
         )
     return (
         "<table><thead><tr><th>Date</th><th>From</th><th>Subject</th><th>Status</th>"
-        "<th>Group</th><th>Matched keywords</th><th>Changes (planned or applied)</th>"
+        "<th>Group</th><th>Matched signals</th><th>Changes (planned or applied)</th>"
         "<th>Dry run</th><th>Error</th></tr></thead><tbody>"
         + "".join(rows)
         + "</tbody></table>"
@@ -129,17 +146,17 @@ def _groups_table(groups: Sequence[KeywordRuleGroup]) -> str:
         return '<p class="muted">No keyword groups.</p>'
     rows = "".join(
         "<tr>"
+        f"<td>{_e(g.priority)}</td>"
         f"<td>{_e(g.label)}</td>"
         f"<td>{'active' if g.is_active else 'inactive'}</td>"
-        f"<td>{_e(', '.join(g.fields))}</td>"
-        f"<td>{_e(g.min_matches)}</td>"
-        f"<td>{_e(', '.join(kw.keyword for kw in g.keywords)) or '—'}</td>"
+        f"<td>{_signals(g, SignalStrength.STRONG)}</td>"
+        f"<td>{_signals(g, SignalStrength.WEAK)}</td>"
         "</tr>"
         for g in groups
     )
     return (
-        "<table><thead><tr><th>Label</th><th>State</th><th>Fields</th>"
-        "<th>Min matches</th><th>Keywords</th></tr></thead>"
+        "<table><thead><tr><th>Priority</th><th>Label</th><th>State</th>"
+        "<th>Strong signals</th><th>Weak signals</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
     )
 

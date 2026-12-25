@@ -3,8 +3,8 @@
     pipeline = build_triage_pipeline(gmail=..., rules=snapshot, dry_run=True)
     outcome = await pipeline.triage(email, user_id="me")
 
-1. The keyword rules (an immutable snapshot) run first; if any matches, its
-   label is the decision.
+1. The keyword rules (an immutable snapshot) run first; if several groups match, the
+   first one by priority is the decision.
 2. Otherwise, with an agent, the agent reads the email and returns a
    structured decision (category, action, mark_as_read, confidence,
    reasoning). Without an agent (keyword-only mode, the only one wired today)
@@ -75,15 +75,22 @@ AGENT_ID = "email-triage"
 
 
 def keyword_decision(result: ProcessingResult) -> TriageDecision | None:
-    """Decision from the keyword rules: best-scoring label, left in the inbox."""
+    """Decision from the keyword rules: the first group by priority, left in the inbox.
+
+    The reasoning is logged, so it says which kind of signal matched and
+    where, never its value (a sender signal is the sender of the email); the
+    values are in the matches stored with the result.
+    """
     if not result.classifications:
         return None
-    best = result.classifications[0]  # sorted by score, highest first
-    keywords = sorted({match.keyword for match in best.matches})
+    best = result.classifications[0]  # sorted by priority
+    found = sorted(
+        {f"{match.strength} {match.type} in {match.field}" for match in best.matches}
+    )
     return TriageDecision(
         category=best.label,
         confidence=1.0,
-        reasoning=f"keyword rule '{best.label}' matched: {', '.join(keywords)}",
+        reasoning=f"keyword rule '{best.label}' matched: {', '.join(found)}",
         source=DecisionSource.KEYWORD,
     )
 

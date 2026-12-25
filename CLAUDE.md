@@ -177,13 +177,15 @@ structural change updates both.
         │   ├── emails/         # models, schemas, repository, service, router, deps, exceptions
         │   ├── email_processing/
         │   │   ├── plain_text.py       # base64url + HTML -> plain text
-        │   │   ├── classifiers/        # Classifier ABC (base.py); keyword.py: normalize(),
-        │   │   │                       #   normalize_keyword(), KeywordClassifier (from a snapshot)
+        │   │   ├── normalization.py    # normalize_keyword(), normalize_sender(),
+        │   │   │                       #   extract_sender_address(), sender_matches()
+        │   │   ├── classifiers/        # Classifier ABC (base.py); keyword.py: KeywordClassifier
+        │   │   │                       #   (signals, strong/weak, priority; from a snapshot)
         │   │   ├── rules/              # keyword_rules.py: KeywordRule (frozen snapshot), group
         │   │   │                       #   invariants, reserved labels; store.py: proposals (memory)
-        │   │   ├── models.py           # KeywordRuleGroup, KeywordRuleKeyword, TriageResult
+        │   │   ├── models.py           # KeywordRuleGroup, KeywordRuleSignal, TriageResult
         │   │   ├── repository.py       # KeywordRuleRepository, TriageResultRepository
-        │   │   ├── schemas.py          # EmailContent, classification, Triage*, rule/result API models
+        │   │   ├── schemas.py          # EmailContent, Signal, classification, Triage*, API models
         │   │   ├── service.py          # EmailProcessingService, KeywordRulesService (DB + proposals)
         │   │   ├── exceptions.py
         │   │   ├── actions.py          # LabelChange; read-only GmailLabels, CategoryResolver,
@@ -203,7 +205,8 @@ structural change updates both.
         ├── alembic/            # migrations
         └── test/
             ├── unit/           # conftest.py (fixtures), fakes.py (FakeGmail, WriteForbiddenGmail,
-            │                   #   FakeAgent, fake repositories...), test_*.py (incl. test_triage_run.py)
+            │                   #   FakeAgent, fake repositories...), test_*.py (incl. test_triage_run.py;
+            │                   #   test_rule_seed.py: the seeded rules on sample emails)
             └── integration/    # real PostgreSQL (<db>_test) + in-memory FakeGmailClient;
                                 #   test_migrations.py runs Alembic on <db>_migrations_test
 ```
@@ -228,25 +231,39 @@ structural change updates both.
   Gmail calls (`*_gmail_*` methods). Categories are Gmail `CATEGORY_*` labels.
 - **Email processing:** `EmailProcessingService` turns an email (model or
   schema, via the `EmailLike` protocol) into plain text and runs the
-  classifiers. `KeywordClassifier` matches whole words ignoring case/accents
-  and is built from a snapshot of rules, compiled once (no shared mutable
-  store). `normalize_keyword()` is the single normalization: reuse it, never
-  write a second one.
+  classifiers. `KeywordClassifier` is built from a snapshot of rules, compiled
+  once (no shared mutable store).
+- **Rule signals:** a group has a priority and a list of signals, each with a
+  type (`sender` or `text`: whole word or phrase, ignoring case/accents) and a
+  strength. A group matches with one strong signal anywhere, one weak text in
+  the subject, or two distinct weak signals (all the weak senders count as
+  one). If several groups match, the lowest `priority` number wins, then the
+  lowest id; never the number of matches.
+- **Normalization** (`normalization.py`): `normalize_keyword()` is the single
+  normalization of text: reuse it, never write a second one. Senders only go
+  through `normalize_sender()` (lowercase, ASCII only): folding accents would
+  let `línkedin.com` pass for `linkedin.com`. Always compare the address from
+  `extract_sender_address()`, never the display name; do not use
+  `email.utils.parseaddr` (some Python versions return the display name of
+  `a@b.com <x@evil.example>`). An ambiguous header has no sender. `a@b.com`
+  is exact; `b.com` accepts the domain and its subdomains.
 - **Keyword rules in PostgreSQL** (`keyword_rule_groups`,
-  `keyword_rule_keywords`): label unique ignoring case (functional index on
-  `lower(label)`, like Gmail), fields, `min_matches`, `is_active`. Each keyword
-  stores the text as typed and `normalize_keyword()` of it (the classifier's
-  own normalization, no PostgreSQL extension); `UNIQUE (group_id,
-  normalized_keyword)` rejects duplicates and the repository turns the
-  violation into `DuplicateKeyword` (409). Invariants, checked by the
-  repository on what it commits (one session, `FOR UPDATE`): an empty group is
-  always inactive (removing the last keyword deactivates it) and an active
-  group has at least `min_matches` keywords. The migration seeds the four
-  original rules. Agents may only *propose* changes
-  (`KeywordRulesService.propose`, proposals in memory, provisional);
-  `approve()` applies them to the database in one transaction.
-- **Triage pipeline** (`triage.py`): keyword rules first (best label, no
-  agent call). Without an agent (keyword-only mode, the only one wired) an
+  `keyword_rule_signals`): label unique ignoring case (functional index on
+  `lower(label)`, like Gmail), `priority`, `is_active`. Each signal stores its
+  type, strength, the value as typed and `Signal.normalized`;
+  `UNIQUE (group_id, type, normalized_value)` rejects duplicates and the
+  repository turns the violation into `DuplicateSignal` (409). Invariants,
+  checked by the repository on what it commits (one session, `FOR UPDATE`): an
+  empty group is always inactive (removing the last signal deactivates it) and
+  an active group must be able to match (a strong signal or a text; weak
+  senders alone never do). Migration `c5d81f0a6b27` deletes every earlier rule
+  and seeds the seven current groups; its downgrade leaves no rules. The
+  repository is public: migrations, tests and docs may only contain senders of
+  services, never of people, nor content of real emails. Agents may only
+  *propose* changes (`KeywordRulesService.propose`, proposals in memory,
+  provisional); `approve()` applies them to the database in one transaction.
+- **Triage pipeline** (`triage.py`): keyword rules first (first group by
+  priority, no agent call). Without an agent (keyword-only mode, the only one wired) an
   unmatched email is `no_match`: no review label, nothing planned. With an
   agent, `EmailClassificationAgent` returns a structured `AgentClassification`
   (category, action keep/archive/spam/trash, mark_as_read, confidence,
@@ -278,6 +295,11 @@ structural change updates both.
     real run that stops halfway still records what it wrote. Statuses:
     `applied`, `dry_run`, `no_match`, `needs_review`, `failed`; sources:
     `keyword`, `agent`, `none`; `run_id` is set only for agent runs.
+  - `matched_keywords` says which signals of the winning group matched and
+    where (`field`: `sender`, `subject`, `body`; `type`, `strength`, `count`).
+    Rows from before signals have no type nor strength (`null` in the API).
+    `rule_group_id` is a historical id without foreign key: it survives the
+    deletion of the group.
 - **Dev page** (`dev_page.py`, `GET /dev/triage`): registered by
   `create_app()` only with `APP_ENV=development`, `include_in_schema=False`,
   plain HTML with every value escaped (email content is untrusted). Its run
@@ -355,6 +377,18 @@ structural change updates both.
 - **Server data:** TanStack Query provider only (`app/AppProviders.tsx`);
   queries will wrap the api-client.
 
+## Pending decisions (NOT implemented)
+
+Agreed for the future worker loop. **None of this exists in the code**: today
+triage never archives, `worker/main.py` is empty and there is no worker state
+table. Do not document or use it as if it existed.
+
+- When a worker run finishes, INBOX must be empty: every email is archived
+  with the label of its category. INBOX will only hold unread emails that
+  arrived after the last run.
+- The worker state table will have a `last_successful_run` column, which marks
+  how far back to read.
+
 ## Development guidelines
 
 ### Typing and data models
@@ -364,6 +398,10 @@ structural change updates both.
   dicts. `Any` only at real boundaries (raw Gmail JSON, MCP tool args/results).
 - Use the existing conventions: `X | None`, `collections.abc` types,
   `Annotated[...]` dependency aliases, `ClassVar` for class constants.
+- Functions decorated with `@contextmanager` / `@asynccontextmanager` are
+  annotated as `Generator[T]` / `AsyncGenerator[T]` (`collections.abc`),
+  never `Iterator[T]` / `AsyncIterator[T]`: the decorator drives the
+  generator protocol (`throw()`/`aclose()` into the `yield`).
 
 ### Database access and dependency injection
 
@@ -411,8 +449,10 @@ structural change updates both.
   (bound `batch_id`, requested/effective dry run, totals), `triage.result.saved`
   per stored row, `triage.planned` (dry run) or `triage.applied` per decision,
   `triage.no_match`; rule changes log `keyword_rules.group.*`,
-  `keyword_rules.keywords.*` and `keyword_rules.proposal.approved`. Ids,
-  statuses, labels and keywords only: never the subject, sender or body.
+  `keyword_rules.signals.*` and `keyword_rules.proposal.approved`. Ids,
+  statuses, labels, types and counts only: never the subject, sender or body,
+  nor the value of a signal (a sender signal may be somebody's address). The
+  engine uses `hide_parameters=True` so database errors carry no row values.
 - **Agents:** wrap each agent execution in `agent_run(agent_id, ...)` (binds
   `run_id`, logs `agent.run.started` / `agent.run.finished` with status and
   duration) and wrap every agent tool with `logged_tool` (`tool.called`,

@@ -1,21 +1,30 @@
 """Alembic migrations on their own database (<db>_migrations_test).
 
 The other integration tests build the schema with create_all; these run the
-real migrations: schema, seed data and downgrade.
+real migrations: schema, seed data, existing data and downgrade.
 """
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
-from sqlalchemy import make_url, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from alembic.migration import MigrationContext
+from sqlalchemy import Connection, make_url, text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    async_sessionmaker,
+    create_async_engine,
+)
 
-from app.modules.email_processing.classifiers.keyword import normalize_keyword
+from app.db.base import Base
+from app.modules.email_processing.repository import KeywordRuleRepository
 from app.test.integration.conftest import TEST_DATABASE_URL, _ensure_database_exists
 
+OLD_RULES = "7a4c2e91b3d5"  # keywords, fields and min_matches
 BACKEND_DIR = __file__.split("app")[0]
 _url = make_url(TEST_DATABASE_URL)
 MIGRATIONS_URL = _url.set(
@@ -44,78 +53,136 @@ async def engine() -> AsyncIterator[AsyncEngine]:
     async with engine.begin() as conn:  # start from an empty database
         await conn.execute(text("DROP SCHEMA public CASCADE"))
         await conn.execute(text("CREATE SCHEMA public"))
-    await alembic("upgrade", "head")
     yield engine
     await engine.dispose()
 
 
-async def test_seed_rules(engine: AsyncEngine) -> None:
+async def rows(engine: AsyncEngine, sql: str) -> list[dict[str, Any]]:
     async with engine.connect() as conn:
-        groups = (
-            await conn.execute(
-                text(
-                    "SELECT label, fields, min_matches, is_active FROM keyword_rule_groups ORDER BY id"
-                )
-            )
-        ).all()
-        keywords = (
-            await conn.execute(
-                text(
-                    "SELECT g.label, k.keyword, k.normalized_keyword FROM keyword_rule_keywords k "
-                    "JOIN keyword_rule_groups g ON g.id = k.group_id ORDER BY k.id"
-                )
-            )
-        ).all()
-
-    assert [g.label for g in groups] == ["invoice", "security", "meeting", "shipping"]
-    assert all(
-        g.fields == ["subject", "body"] and g.min_matches == 1 and g.is_active
-        for g in groups
-    )
-    counts = {label: sum(k.label == label for k in keywords) for label, *_ in groups}
-    assert counts == {"invoice": 7, "security": 7, "meeting": 6, "shipping": 7}
-    assert ("security", "código de verificación", "codigo de verificacion") in keywords
-    # The seed's normalized values are what the classifier's function produces.
-    assert all(k.normalized_keyword == normalize_keyword(k.keyword) for k in keywords)
+        return [dict(row) for row in (await conn.execute(text(sql))).mappings()]
 
 
-async def test_constraints_and_sequences_after_seed(engine: AsyncEngine) -> None:
+async def execute(engine: AsyncEngine, sql: str) -> None:
     async with engine.begin() as conn:
-        new_id = await conn.scalar(
-            text(
-                "INSERT INTO keyword_rule_groups (label, fields, min_matches) "
-                "VALUES ('travel', ARRAY['subject'], 1) RETURNING id"
-            )
-        )
-        assert new_id == 5  # the sequence continues after the seeded ids
-    with pytest.raises(Exception, match="uq_keyword_rule_groups_lower_label"):
-        async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "INSERT INTO keyword_rule_groups (label, fields, min_matches) VALUES ('INVOICE', ARRAY['body'], 1)"
-                )
-            )
-    with pytest.raises(
-        Exception, match="uq_keyword_rule_keywords_group_id_normalized_keyword"
-    ):
-        async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "INSERT INTO keyword_rule_keywords (group_id, keyword, normalized_keyword) "
-                    "VALUES (1, 'FACTURA', 'factura')"
-                )
-            )
+        await conn.execute(text(sql))
 
 
-async def test_downgrade_and_upgrade_again(engine: AsyncEngine) -> None:
-    await alembic("downgrade", "f3317540909e")
+async def test_seeded_groups(engine: AsyncEngine) -> None:
+    await alembic("upgrade", "head")
+
+    groups = await rows(engine, "SELECT * FROM keyword_rule_groups ORDER BY priority")
+    assert [(g["label"], g["priority"]) for g in groups] == [
+        ("Seguridad", 10),
+        ("Trabajo/Procesos", 20),
+        ("Trabajo/Ofertas", 30),
+        ("Facturas", 40),
+        ("Compras", 50),
+        ("Citas", 60),
+        ("Desarrollo", 70),
+    ]
+    assert all(g["is_active"] for g in groups)
+
+    # The application reads them, and agrees with the normalized values stored.
+    repository = KeywordRuleRepository(async_sessionmaker(engine))
+    assert len(await repository.list_active_rules()) == 7
+    for group in await repository.list_groups():
+        for signal in group.signals:
+            assert signal.normalized_value == signal.to_signal().normalized
+
+
+async def test_models_and_migrations_agree(engine: AsyncEngine) -> None:
+    await alembic("upgrade", "head")
+
+    def differences(connection: Connection) -> list[Any]:
+        return compare_metadata(MigrationContext.configure(connection), Base.metadata)
+
     async with engine.connect() as conn:
-        tables = set(
-            (
-                await conn.execute(
-                    text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
-                )
-            ).scalars()
+        assert await conn.run_sync(differences) == []
+
+
+async def test_constraints(engine: AsyncEngine) -> None:
+    await alembic("upgrade", "head")
+    insert_signal = (
+        "INSERT INTO keyword_rule_signals (group_id, type, strength, value, normalized_value) "
+        "SELECT id, '{}', '{}', 'X', 'tu factura' FROM keyword_rule_groups WHERE label = 'Facturas'"
+    )
+    for sql, constraint in [
+        (
+            "INSERT INTO keyword_rule_groups (label, priority) VALUES ('FACTURAS', 1)",
+            "uq_keyword_rule_groups_lower_label",
+        ),
+        (
+            "INSERT INTO keyword_rule_groups (label, priority) VALUES ('x', 0)",
+            "ck_keyword_rule_groups_priority_positive",
+        ),
+        # Same type and text, even with another strength.
+        (
+            insert_signal.format("text", "strong"),
+            "uq_keyword_rule_signals_group_id_type_normalized_value",
+        ),
+        (insert_signal.format("body", "weak"), "ck_keyword_rule_signals_type_valid"),
+        (
+            insert_signal.format("sender", "medium"),
+            "ck_keyword_rule_signals_strength_valid",
+        ),
+    ]:
+        with pytest.raises(Exception, match=constraint):
+            await execute(engine, sql)
+
+
+async def test_upgrade_replaces_all_the_rules_and_keeps_the_history(
+    engine: AsyncEngine,
+) -> None:
+    await alembic("upgrade", OLD_RULES)
+    # A group created through the API, besides the four seeded ones.
+    await execute(
+        engine,
+        "INSERT INTO keyword_rule_groups (label, fields, min_matches) "
+        "VALUES ('job', ARRAY['subject'], 1)",
+    )
+    await execute(
+        engine,
+        "INSERT INTO keyword_rule_keywords (group_id, keyword, normalized_keyword) "
+        "VALUES (5, 'Empleo', 'empleo')",
+    )
+    for gmail_id, group_id, category in [("m1", 5, "'job'"), ("m2", "NULL", "NULL")]:
+        await execute(
+            engine,
+            "INSERT INTO triage_results (batch_id, gmail_id, source, status, dry_run, "
+            "rule_group_id, category, matched_keywords, mark_as_read, added_labels, "
+            "removed_labels, labels_to_create) VALUES ('b', "
+            f"'{gmail_id}', 'keyword', 'dry_run', true, {group_id}, {category}, "
+            """'[{"keyword": "Empleo", "field": "subject", "count": 1}]', """
+            "false, '{}', '{}', '{}')",
         )
-    assert "triage_results" not in tables and "emails" in tables
+    history_sql = "SELECT * FROM triage_results ORDER BY id"
+    history = await rows(engine, history_sql)
+
+    await alembic("upgrade", "head")
+
+    assert await rows(engine, history_sql) == history  # untouched, rule_group_id too
+    groups = await rows(engine, "SELECT id, label FROM keyword_rule_groups")
+    assert len(groups) == 7
+    assert not {g["label"] for g in groups} & {"job", "invoice", "security"}
+    assert min(g["id"] for g in groups) > 5  # old ids are not reused
+
+    # Downgrade: previous schema without rules; only the links to groups are lost.
+    await alembic("downgrade", OLD_RULES)
+    assert await rows(engine, "SELECT * FROM keyword_rule_groups") == []
+    assert await rows(engine, "SELECT * FROM keyword_rule_keywords") == []
+    assert await rows(engine, history_sql) == [
+        row | {"rule_group_id": None} for row in history
+    ]
+    await alembic("upgrade", "head")
+    assert len(await rows(engine, "SELECT id FROM keyword_rule_groups")) == 7
+
+
+async def test_downgrade_to_before_the_rules(engine: AsyncEngine) -> None:
+    await alembic("upgrade", "head")
+    await alembic("downgrade", "f3317540909e")
+    tables = await rows(
+        engine, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+    )
+    names = {table["tablename"] for table in tables}
+    assert "triage_results" not in names and "emails" in names
     await alembic("upgrade", "head")

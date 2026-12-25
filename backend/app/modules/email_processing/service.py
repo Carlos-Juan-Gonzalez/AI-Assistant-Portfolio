@@ -1,10 +1,10 @@
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Protocol
 
 from app.core.logging import get_logger
 from app.modules.email_processing.classifiers.base import Classifier
-from app.modules.email_processing.classifiers.keyword import normalize_keyword
 from app.modules.email_processing.exceptions import (
     InvalidKeywordGroup,
     KeywordGroupNotFound,
@@ -12,6 +12,7 @@ from app.modules.email_processing.exceptions import (
     KeywordProposalNotFound,
 )
 from app.modules.email_processing.models import KeywordRuleGroup
+from app.modules.email_processing.normalization import extract_sender_address
 from app.modules.email_processing.plain_text import EmailPartLike, extract_body_text
 from app.modules.email_processing.repository import KeywordRuleRepository
 from app.modules.email_processing.rules.keyword_rules import (
@@ -28,6 +29,8 @@ from app.modules.email_processing.schemas import (
     KeywordGroupUpdate,
     ProcessingResult,
     ProposalStatus,
+    Signal,
+    SignalRef,
 )
 
 log = get_logger(__name__)
@@ -38,6 +41,9 @@ class EmailLike(Protocol):
 
     @property
     def gmail_id(self) -> str: ...
+
+    @property
+    def sender(self) -> str | None: ...  # raw From header
 
     @property
     def subject(self) -> str | None: ...
@@ -57,6 +63,7 @@ class EmailProcessingService:
     def extract_content(self, email: EmailLike) -> EmailContent:
         return EmailContent(
             gmail_id=email.gmail_id,
+            sender=extract_sender_address(email.sender),
             subject=(email.subject or "").strip(),
             body=extract_body_text(email.parts),
         )
@@ -73,6 +80,11 @@ class EmailProcessingService:
         )
 
 
+def _signal_counts(signals: Iterable[SignalRef]) -> dict[str, int]:
+    """For the logs: a sender signal may be somebody's address, never log values."""
+    return dict(Counter(signal.type.value for signal in signals))
+
+
 class KeywordRulesService:
     """Keyword rule groups (PostgreSQL) and the proposals to change them.
 
@@ -80,8 +92,8 @@ class KeywordRulesService:
     changes until the user calls `approve`. Proposals are kept in memory
     (KeywordProposalStore, provisional).
 
-    Group invariants (empty groups are always inactive, an active group has at
-    least `min_matches` keywords) are checked by the repository on the state
+    Group invariants (empty groups are always inactive, an active group must
+    be able to match) are checked by the repository on the state
     it commits.
     """
 
@@ -118,17 +130,17 @@ class KeywordRulesService:
         self._check_label(data.label)
         group = await self._rules.create_group(
             label=data.label,
-            fields=[field.value for field in data.fields],
-            min_matches=data.min_matches,
+            priority=data.priority,
             is_active=data.is_active,
-            keywords=data.keywords,
+            signals=data.signals,
         )
         log.info(
             "keyword_rules.group.created",
             group_id=group.id,
             label=group.label,
+            priority=group.priority,
             is_active=group.is_active,
-            keywords=len(group.keywords),
+            signals=_signal_counts(data.signals),
         )
         return group
 
@@ -138,8 +150,6 @@ class KeywordRulesService:
         values = data.model_dump(exclude_unset=True, exclude_none=True)
         if "label" in values:
             self._check_label(values["label"])
-        if "fields" in values:
-            values["fields"] = [field.value for field in data.fields or []]
         group = await self._rules.update_group(group_id, values)
         if group is None:
             raise KeywordGroupNotFound(group_id)
@@ -157,31 +167,31 @@ class KeywordRulesService:
             raise KeywordGroupNotFound(group_id)
         log.info("keyword_rules.group.deleted", group_id=group_id)
 
-    async def add_keywords(
-        self, group_id: int, keywords: Sequence[str]
+    async def add_signals(
+        self, group_id: int, signals: Sequence[Signal]
     ) -> KeywordRuleGroup:
-        group = await self._rules.add_keywords(group_id, keywords)
+        group = await self._rules.add_signals(group_id, signals)
         if group is None:
             raise KeywordGroupNotFound(group_id)
         log.info(
-            "keyword_rules.keywords.added",
+            "keyword_rules.signals.added",
             group_id=group_id,
             label=group.label,
-            keywords=list(keywords),
+            signals=_signal_counts(signals),
         )
         return group
 
-    async def remove_keyword(self, group_id: int, keyword_id: int) -> KeywordRuleGroup:
-        """Removing the last keyword leaves the group empty and inactive."""
-        group = await self._rules.remove_keyword(group_id, keyword_id)
+    async def remove_signal(self, group_id: int, signal_id: int) -> KeywordRuleGroup:
+        """Removing the last signal leaves the group empty and inactive."""
+        group = await self._rules.remove_signal(group_id, signal_id)
         if group is None:
             raise KeywordGroupNotFound(group_id)
         log.info(
-            "keyword_rules.keywords.removed",
+            "keyword_rules.signals.removed",
             group_id=group_id,
             label=group.label,
-            keyword_id=keyword_id,
-            remaining=len(group.keywords),
+            signal_id=signal_id,
+            remaining=len(group.signals),
             is_active=group.is_active,
         )
         return group
@@ -213,28 +223,28 @@ class KeywordRulesService:
             raise KeywordProposalNotFound(proposal_id)
         return proposal
 
-    async def preview(self, proposal: KeywordChangeRequest) -> list[str]:
-        """Keywords the group would have if approved now (empty: group left inactive)."""
-        current = await self._rules.get_by_label(proposal.label)
-        keywords = [kw.keyword for kw in current.keywords] if current else []
-        removed = {normalize_keyword(kw) for kw in proposal.remove}
-        keywords = [kw for kw in keywords if normalize_keyword(kw) not in removed]
-        seen = {normalize_keyword(kw) for kw in keywords}
-        for kw in proposal.add:
-            if normalize_keyword(kw) not in seen:
-                keywords.append(kw)
-                seen.add(normalize_keyword(kw))
-        return keywords
+    async def preview(self, proposal: KeywordChangeRequest) -> list[Signal]:
+        """Signals the group would have if approved now (empty: group left inactive)."""
+        group = await self._rules.get_by_label(proposal.label)
+        current = [row.to_signal() for row in group.signals] if group else []
+        removed = {ref.key for ref in proposal.remove}
+        signals = {s.key: s for s in current if s.key not in removed}
+        for signal in proposal.add:
+            existing = signals.get(signal.key, signal)
+            signals[signal.key] = existing.model_copy(
+                update={"strength": signal.strength}
+            )
+        return list(signals.values())
 
     async def approve(self, proposal_id: str) -> KeywordRuleGroup | None:
         """Apply the proposal to the groups in the database.
 
         Returns the group (inactive if left empty), or None when the proposal
-        only removed keywords from a label that has no group.
+        only removed signals from a label that has no group.
         """
         proposal = self._pending(proposal_id)
         self._check_label(proposal.label)
-        group = await self._rules.apply_keyword_change(
+        group = await self._rules.apply_signal_change(
             proposal.label, add=proposal.add, remove=proposal.remove
         )
         self._resolve(proposal, ProposalStatus.APPROVED)
@@ -244,8 +254,8 @@ class KeywordRulesService:
                 proposal_id=proposal.id,
                 group_id=group.id,
                 label=group.label,
-                added=proposal.add,
-                removed=proposal.remove,
+                added=_signal_counts(proposal.add),
+                removed=_signal_counts(proposal.remove),
                 is_active=group.is_active,
             )
         return group

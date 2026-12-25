@@ -229,7 +229,7 @@ class TriageService:
                     error=exc.message if isinstance(exc, DomainError) else repr(exc),
                 )
 
-        row = await self._results.add(_result_row(batch_id, ref, email, outcome))
+        row = await self._results.create(_result_row(batch_id, ref, email, outcome))
         log.info(
             "triage.result.saved",
             result_id=row.id,

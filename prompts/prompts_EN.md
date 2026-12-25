@@ -551,3 +551,109 @@ Answers to the plan decisions of the previous entry:
 ## 2026-12-21_18-04-46 — Triage read bound (worker) and commit
 
 OK, of all the pending decisions, the one that worries me most, and rightly so, is the `limit` having no bound. Since this will be run by a worker that runs every so often, keep in memory that the bound is up to the last time the worker ran, and that the worker must have a `last_successful_run` column in the worker state table. And prepare the commit; I will open the pull request.
+
+## 2026-12-23_17-32-14 — Context managers: Generator instead of Iterator
+
+OK, go through every function decorated as a context manager that returns an iterator. The recommendation is that they return a generator. If you see fit, save it in CLAUDE.md so that iterator is never used again as the return type of a function decorated as a context manager.
+
+## 2026-12-25_11-20-00 — Triage rules from scratch: signals, priority and new groups
+
+Let's clean up the triage keyword rules and rebuild them from scratch. The current ones were created as a test.
+
+Before writing code, review the current state, show me a plan with the doubtful decisions and wait for my approval.
+
+### Out of scope
+
+- The worker loop, connecting the agent and archiving emails.
+- Turning on EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS: it stays false. Nothing is written to Gmail.
+- Adding dependencies.
+
+### 1. Real senders (read only)
+
+Query `triage_results` in my local database and show me in the plan the most frequent addresses and domains, counting each `gmail_id` only once, with the group you would give them. If there is little data, tell me and I will launch a run with more emails.
+
+The repository is public: migrations, tests and documentation may only contain senders of services (LinkedIn, GitHub...), never addresses of people nor content of my emails. Do not invent addresses: mark the ones you have not seen in the data.
+
+### 2. New rule model
+
+Each group has a label, a priority, an active state and a list of signals. Each signal has:
+
+- Type: `sender` or `text` (whole word or phrase).
+- Strength: `strong` or `weak`.
+
+A group matches if one of these conditions is met:
+
+- There is at least one strong signal in the sender, the subject or the body.
+- There is a weak text signal in the subject.
+- There are at least two distinct weak signals; a weak sender counts as one.
+
+Sender:
+
+- Compare the real address, never the display name.
+- `a@b.com` requires the exact address. `b.com` accepts that domain and its subdomains, but not `otrob.com`.
+
+If several groups match, the one with the highest priority wins, not the one with the most words. The order must be deterministic.
+
+This model replaces `min_matches` and `fields`, unless you see a reason to keep them. Keep `normalize_keyword()` as the only text normalization, whole-word matching and duplicates rejected by the database. Review the invariants: an empty group is always inactive and an active group must be able to match.
+
+### 3. Cleanup and new groups
+
+Create a new migration, without editing the existing ones, that:
+
+- Deletes ALL the current groups and keywords, including the ones I created through the API, such as `job`.
+- Keeps the `triage_results` history intact.
+- Loads these groups, in priority order:
+
+1. `Seguridad`: codes, logins and passwords. "código de verificación", "nuevo inicio de sesión", "restablecer tu contraseña", "verification code", "security alert".
+2. `Trabajo/Procesos`: my applications and interviews. "hemos recibido tu candidatura", "proceso de selección", "your application to", "schedule an interview".
+3. `Trabajo/Ofertas`: automatic job alerts. "nuevas ofertas de empleo", "empleos recomendados", "new jobs for you", "job alert".
+4. `Facturas`: "tu factura", "factura disponible", "recibo de pago", "payment receipt".
+5. `Compras`: "tu pedido ha sido enviado", "confirmación de pedido", "out for delivery".
+6. `Citas`: "confirmación de cita", "te ha invitado a una reunión", "invitation:".
+7. `Desarrollo`: GitHub, Google Cloud and deployments. "pull request", "workflow run", "build failed".
+
+The phrases are examples: propose the full list in the plan, in Spanish and English, separating strong and weak signals. Criteria:
+
+- Prefer full phrases and exact senders.
+- `pago`, `cita`, `oferta`, `seguimiento`, `invitación` and `position` cannot be used on their own, only inside a phrase.
+- Avoid typical footer texts.
+- The LinkedIn domain alone is not enough for `Trabajo/Ofertas`: it also sends messages and invitations.
+- Do not create spam or promotions groups.
+
+Explain what the downgrade does: the deleted rules cannot be recovered. Do not apply the migration to my database without my confirmation, please.
+
+### 4. Rest of the code
+
+- Adapt the rules API, the classifier, `/dev/triage` and the agent tools that use the rules, without connecting the agent.
+- The history must say which signal matched and where: sender, subject or body. The old rows must still be readable.
+- Do not log senders, subjects or bodies.
+- Regenerate the frontend client.
+
+### 5. Tests
+
+Cover strong and weak signals, domain versus exact address, a similar domain that must not match, the fake display name, the priority between groups, a LinkedIn email that is not a job offer and the migration with previous groups and history. pytest, ruff, mypy and `pnpm check` must pass.
+
+### 6. Documentation
+
+- Update `CLAUDE.md` and `README.md`, and save this prompt in `prompts/` in both languages.
+- Add to `CLAUDE.md` a section of pending decisions, clearly marked as NOT implemented:
+  - When each worker run finishes, INBOX must be empty: every email is archived with the label of its category. INBOX will only hold unread emails that arrived after the last run.
+  - The worker state table will have a `last_successful_run` column, which marks how far back to read.
+
+When you finish, summarise the changes and give me the commands to apply the migration and launch a run with `reprocess`. Do not commit until I ask you to.
+
+## 2026-12-25_12-00-00 — Answers to the signals plan: subscriptions and process replies
+
+OK, we approve the plan in section 6, except the Postman one, which is correct. You don't have to do anything with it. I would like, though, I have realised that the invoices group should also cover subscriptions and renewals. If you can make keywords that take them into account. And in jobs / processes we have to take negative replies into account. I also want them to take into account the negative replies to job processes that, well, I have been given, right? The classic "we are sorry not to continue with the process", "we are going to continue with profiles that are a better fit for what we are looking for", etc., etc. And the updates of a process that has not finished, but where we move on to the next round.
+
+## 2026-12-25_12-13-00 — Apply the migration and test
+
+apply the migration and launch the run with reprocess
+
+## 2026-12-25_12-17-00 — Workable in Procesos
+
+yes, add workable to Procesos, do not run it on archived emails, finish now
+
+## 2026-12-25_12-20-00 — Commit
+
+make the commit, do not separate the generator changes, that is an internal change and not very important

@@ -21,7 +21,13 @@ from app.modules.email_processing.repository import (
     TriageResultRepository,
 )
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
-from app.modules.email_processing.schemas import DecisionSource, TriageDecision
+from app.modules.email_processing.schemas import (
+    DecisionSource,
+    Signal,
+    SignalStrength,
+    SignalType,
+    TriageDecision,
+)
 from app.modules.email_processing.service import EmailProcessingService
 from app.modules.email_processing.triage import (
     DryRunApplier,
@@ -35,6 +41,22 @@ from app.modules.emails.schemas import EmailCreate, EmailPartCreate
 
 TRASH = "Assistant/Trash"
 REVIEW = "Assistant/Review"
+
+
+def signal(value: str, strength: str = "strong", type: str = "text") -> Signal:
+    return Signal(type=SignalType(type), strength=SignalStrength(strength), value=value)
+
+
+def rule(
+    label: str, *signals: str | Signal, id: int | None = None, priority: int = 100
+) -> KeywordRule:
+    """A rule; plain strings are strong text signals."""
+    return KeywordRule(
+        id=id,
+        label=label,
+        priority=priority,
+        signals=tuple(signal(s) if isinstance(s, str) else s for s in signals),
+    )
 
 
 def b64url(text: str) -> str:
@@ -182,7 +204,7 @@ class FakeResultRepository:
     def __init__(self) -> None:
         self.rows: list[TriageResult] = []
 
-    async def add(self, result: TriageResult) -> TriageResult:
+    async def create(self, result: TriageResult) -> TriageResult:
         result.id = len(self.rows) + 1
         result.created_at = result.updated_at = datetime.now(UTC)
         self.rows.append(result)
@@ -211,10 +233,13 @@ def decision(**kwargs: Any) -> TriageDecision:
     return TriageDecision(**(defaults | kwargs))
 
 
-def email(gmail_id: str, subject: str, body: str) -> EmailCreate:
+def email(
+    gmail_id: str, subject: str, body: str, sender: str | None = None
+) -> EmailCreate:
     return EmailCreate(
         gmail_id=gmail_id,
         thread_id="t",
+        sender=sender,
         subject=subject,
         parts=[EmailPartCreate(mime_type="text/plain", data=b64url(body))],
     )

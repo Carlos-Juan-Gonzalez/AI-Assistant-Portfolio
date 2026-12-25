@@ -1,6 +1,11 @@
 import pytest
 
-from app.test.integration.conftest import ClientFactory, FakeGmailClient, with_settings
+from app.test.integration.conftest import (
+    ClientFactory,
+    FakeGmailClient,
+    text_signals,
+    with_settings,
+)
 
 DEV = "/dev/triage"
 XSS = '<script>alert("x")</script>'
@@ -24,7 +29,8 @@ async def test_dev_page_lists_escaped_results_and_groups(
     gmail.add_message("m/2", subject="Hola")
     async with make_client(with_settings(app_env="development")) as client:
         created = await client.post(
-            "/api/v1/keyword-rules", json={"label": "invoice", "keywords": ["factura"]}
+            "/api/v1/keyword-rules",
+            json={"label": "invoice", "signals": text_signals("factura")},
         )
         assert created.status_code == 201
 
@@ -45,7 +51,7 @@ async def test_dev_page_lists_escaped_results_and_groups(
     assert XSS not in html
     assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in html
     assert "https://mail.google.com/mail/u/0/#all/m%2F2" in html
-    assert "invoice" in html and "factura (subject ×1)" in html
+    assert "invoice" in html and "factura (subject ×1, strong)" in html
     assert "processed: 2" in html  # summary of the run just launched
     assert gmail.writes == []  # the page only launches dry runs
     assert not any(path.startswith("/dev") for path in schema["paths"])
