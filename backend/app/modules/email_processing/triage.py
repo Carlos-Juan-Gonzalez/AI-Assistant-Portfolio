@@ -1,36 +1,38 @@
-"""Email triage: keyword rules -> (classification agent) -> plan -> apply.
+"""Email triage: keyword rules -> guardrails -> agent -> plan -> apply.
 
-    pipeline = build_triage_pipeline(gmail=..., rules=snapshot, dry_run=True)
+    pipeline = build_triage_pipeline(gmail=..., rules=snapshot, mode=...)
     outcome = await pipeline.triage(email, user_id="me")
 
 1. The keyword rules (an immutable snapshot) run first; if several groups match, the
    first one by priority is the decision.
-2. Otherwise, with an agent, the agent reads the email and returns a
-   structured decision (category, action, mark_as_read, confidence,
-   reasoning). Without an agent (keyword-only mode, the only one wired today)
-   the email goes to review (`needs_review`, source `none`).
-3. TriagePlanner turns the decision into a TriagePlan, reading Gmail only.
-   Agent decisions with low confidence or an unknown category become "review
-   label only". Every plan takes the email out of the inbox, always with a
-   label (TriagePlanner._file): `keep` and `archive` both mean "label and
-   archive"; spam and trash keep their own destination.
-4. A PlanApplier executes the plan: GmailPlanApplier writes it to Gmail in
-   one call; DryRunApplier only returns it. Which one exists is decided once,
-   in build_triage_pipeline(dry_run=...): in a dry run no Gmail writer is
-   built and every component only sees a ReadOnlyGmail.
+2. Without an agent (EMAIL_TRIAGE_AGENT_ENABLED=false) the rest goes to
+   review (`needs_review`, source `none`).
+3. With an agent, the guardrails inspect the email first: any signal sends it
+   to quarantine and the agent is never called.
+4. The agent reads the email and returns a structured decision, or a question
+   for the user. There is a maximum of calls per run (the emails above it go
+   to review), and if Claude is not available it is not called again.
+5. TriagePlanner turns the decision into a TriagePlan, reading Gmail only.
+   What the agent does not settle (it asks, low confidence, unknown category,
+   suspected manipulation, action that needs approval) becomes "review label
+   only" plus a PendingQuestion. Every plan takes the email out of the inbox,
+   always with a label (TriagePlanner._file).
+6. A PlanApplier executes the plan: GmailPlanApplier writes it to Gmail in
+   one call; DryRunApplier only returns it. There is one executor for the
+   rules and another for the agent path; which applier each one gets is decided
+   once, in _Wiring.executor. If both are in dry run no Gmail writer is built, and
+   every component only sees a ReadOnlyGmail.
 
 Logging: each agent classification runs inside `agent_run` (channel=agent,
 run_id), which also covers applying its decision; `triage.applied` (or
-`triage.planned` in a dry run) records the decision and the Gmail changes.
+`triage.planned` in a dry run) records the decision and the Gmail changes. The
+texts written by the agent are stored, never logged: they may echo the email.
 """
 
 import asyncio
-import time
-from collections import Counter
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
 from typing import ClassVar, Protocol
-from uuid import uuid4
 
 import structlog
 
@@ -38,7 +40,7 @@ from app.core.config import Settings, settings
 from app.core.exceptions import DomainError
 from app.core.logging import get_logger
 from app.integrations.claude_agent.client import ClaudeAgentClient
-from app.integrations.claude_agent.exceptions import ClaudeAgentError
+from app.integrations.claude_agent.exceptions import ClaudeAgentUnavailable
 from app.integrations.claude_agent.tracing import AgentRunStatus, agent_run
 from app.integrations.gmail.client import GmailClient, ReadOnlyGmail
 from app.integrations.gmail.exceptions import (
@@ -50,7 +52,6 @@ from app.modules.email_processing.actions import (
     MARK_AS_READ,
     MOVE_TO_SPAM,
     CategoryResolver,
-    GmailActions,
     GmailLabels,
     GmailWriter,
     LabelChange,
@@ -58,22 +59,38 @@ from app.modules.email_processing.actions import (
     LabelPlanner,
     add_label,
     pending_trash,
+    remove_label,
 )
 from app.modules.email_processing.agent import EmailClassificationAgent
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
-from app.modules.email_processing.exceptions import AgentClassificationError
+from app.modules.email_processing.exceptions import (
+    AgentClassificationError,
+    UnknownCategory,
+)
+from app.modules.email_processing.guardrails.base import Guardrail
+from app.modules.email_processing.guardrails.injection import PromptInjectionGuardrail
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
+from app.modules.email_processing.run_mode import RunMode
 from app.modules.email_processing.schemas import (
+    AgentVerdict,
+    AskReason,
     ClassificationResult,
     DecisionSource,
+    GuardrailSignal,
+    PendingQuestion,
+    PendingReason,
     ProcessingResult,
+    Suggestion,
     TriageAction,
     TriageDecision,
     TriageOutcome,
     TriageStatus,
 )
 from app.modules.email_processing.service import EmailLike, EmailProcessingService
-from app.modules.email_processing.triage_tools import build_triage_tools_server
+from app.modules.email_processing.triage_tools import (
+    SingleEmail,
+    build_read_tools_server,
+)
 
 log = get_logger(__name__)
 
@@ -107,14 +124,32 @@ def keyword_decision(result: ProcessingResult) -> TriageDecision | None:
 @dataclass(frozen=True)
 class TriagePlan:
     gmail_id: str
+    source: DecisionSource
     decision: TriageDecision | None
     category: str | None
     labels: LabelPlan
     review_reason: str | None = None
+    pending: PendingQuestion | None = None  # only with review_reason
+    guardrail_signals: tuple[GuardrailSignal, ...] = ()
 
     @property
     def needs_review(self) -> bool:
         return self.review_reason is not None
+
+
+def _names(suggestion: Suggestion) -> str:
+    category = f"«{suggestion.category}» y " if suggestion.category else ""
+    return f"{category}acción «{suggestion.action}»"
+
+
+# Shown to the user (in Spanish, as the agent's own questions).
+_QUESTIONS = {
+    PendingReason.UNCERTAIN: "El agente no sabe dónde va este email. ¿Cómo lo archivo?",
+    PendingReason.LOW_CONFIDENCE: "El agente no está seguro. ¿Cómo archivo este email?",
+    PendingReason.UNKNOWN_CATEGORY: "Ninguna categoría disponible encaja. ¿Cómo lo archivo?",
+    PendingReason.MANIPULATION_SUSPECTED: "Este email parece intentar manipular al "
+    "agente. Revísalo con cuidado: ¿cómo lo archivo?",
+}
 
 
 class TriagePlanner:
@@ -124,45 +159,83 @@ class TriagePlanner:
         self,
         *,
         categories: CategoryResolver,
+        user_categories: CategoryResolver,
         labels: LabelPlanner,
         trash_label: str,
         review_label: str,
+        quarantine_label: str,
         min_confidence: float,
+        approval_actions: Collection[str] = (),
     ) -> None:
         self._categories = categories
+        self._user_categories = user_categories  # what the user may choose
         self._labels = labels
         self._trash_label = trash_label
         self._review_label = review_label
+        self._quarantine_label = quarantine_label
         self._min_confidence = min_confidence
+        self._approval_actions = frozenset(approval_actions)
 
     async def plan(self, gmail_id: str, decision: TriageDecision) -> TriagePlan:
         category = await self._categories.resolve(decision.category)
-        problem = self._review_reason(decision, category)
-        if problem is not None:
-            return await self.plan_review(
-                gmail_id, problem, decision=decision, category=category
+        if decision.source == DecisionSource.AGENT and (
+            problem := self._pending_reason(decision, category)
+        ):
+            reason, detail = problem
+            return TriagePlan(
+                gmail_id,
+                decision.source,
+                decision,
+                category,
+                await self._file(add_label(self._review_label)),
+                review_reason=detail,
+                pending=await self._question(reason, decision, category),
             )
-        changes = [add_label(category)] if category else []
-        if decision.mark_as_read:
-            changes.append(MARK_AS_READ)
-        changes.append(self._destination(decision.action))
-        return TriagePlan(gmail_id, decision, category, await self._file(*changes))
-
-    async def plan_review(
-        self,
-        gmail_id: str,
-        reason: str,
-        *,
-        decision: TriageDecision | None = None,
-        category: str | None = None,
-    ) -> TriagePlan:
-        """Not classified, or not reliably: only the review label."""
         return TriagePlan(
             gmail_id,
+            decision.source,
             decision,
             category,
+            await self._file(*self._changes(decision, category)),
+        )
+
+    async def plan_answer(self, gmail_id: str, decision: TriageDecision) -> TriagePlan:
+        """The user's answer to a pending decision: applied as it is, and the
+        review label is removed. Raises UnknownCategory."""
+        category = await self._user_categories.resolve(decision.category)
+        if decision.category and category is None:
+            raise UnknownCategory(decision.category)
+        return TriagePlan(
+            gmail_id,
+            decision.source,
+            decision,
+            category,
+            await self._file(
+                *self._changes(decision, category), remove_label(self._review_label)
+            ),
+        )
+
+    async def plan_review(self, gmail_id: str, reason: str) -> TriagePlan:
+        """Nobody classified it: only the review label."""
+        return TriagePlan(
+            gmail_id,
+            DecisionSource.NONE,
+            None,
+            None,
             await self._file(add_label(self._review_label)),
             review_reason=reason,
+        )
+
+    async def plan_quarantine(
+        self, gmail_id: str, signals: Sequence[GuardrailSignal]
+    ) -> TriagePlan:
+        return TriagePlan(
+            gmail_id,
+            DecisionSource.GUARDRAIL,
+            None,
+            None,
+            await self._file(add_label(self._quarantine_label)),
+            guardrail_signals=tuple(signals),
         )
 
     async def _file(self, *changes: LabelChange) -> LabelPlan:
@@ -173,19 +246,77 @@ class TriagePlanner:
         """
         return await self._labels.plan(*changes, ARCHIVE)
 
-    def _review_reason(
+    def _changes(
         self, decision: TriageDecision, category: str | None
-    ) -> str | None:
+    ) -> list[LabelChange]:
+        changes = [add_label(category)] if category else []
+        if decision.mark_as_read:
+            changes.append(MARK_AS_READ)
+        changes.append(self._destination(decision.action))
+        return changes
+
+    def _pending_reason(
+        self, decision: TriageDecision, category: str | None
+    ) -> tuple[PendingReason, str] | None:
+        """Why the user must decide, if so. Manipulation goes first: the rest of
+        that output (category, confidence) cannot be trusted."""
+        if decision.ask_reason == AskReason.MANIPULATION_SUSPECTED:
+            return PendingReason.MANIPULATION_SUSPECTED, "manipulation suspected"
+        if decision.outcome == AgentVerdict.ASK_USER:
+            return PendingReason.UNCERTAIN, "the agent asks the user"
         if decision.confidence < self._min_confidence:
-            return f"confidence {decision.confidence:.2f} < {self._min_confidence:.2f}"
+            return (
+                PendingReason.LOW_CONFIDENCE,
+                f"confidence {decision.confidence:.2f} < {self._min_confidence:.2f}",
+            )
         if decision.category and category is None:
-            return f"unknown category {decision.category!r}"
+            return (
+                PendingReason.UNKNOWN_CATEGORY,
+                f"unknown category {decision.category!r}",
+            )
         if category is None and decision.action in (
             TriageAction.KEEP,
             TriageAction.ARCHIVE,
         ):
-            return "no category"
+            return PendingReason.UNKNOWN_CATEGORY, "no category"
+        if decision.action in self._approval_actions:
+            return (
+                PendingReason.APPROVAL_REQUIRED,
+                f"action {decision.action} needs the user's approval",
+            )
         return None
+
+    async def _question(
+        self, reason: PendingReason, decision: TriageDecision, category: str | None
+    ) -> PendingQuestion:
+        if reason == PendingReason.MANIPULATION_SUSPECTED:
+            # Nothing the email may have dictated: a fixed text, no suggestions.
+            return PendingQuestion(reason=reason, question=_QUESTIONS[reason])
+        proposed = Suggestion(category=category, action=decision.action)
+        candidates = list(decision.suggestions)
+        if reason in (PendingReason.APPROVAL_REQUIRED, PendingReason.LOW_CONFIDENCE):
+            candidates.insert(0, proposed)
+        suggestions: list[Suggestion] = []
+        for candidate in candidates:
+            name = await self._categories.resolve(candidate.category)
+            known = Suggestion(category=name, action=candidate.action)
+            # Only answers that would be accepted.
+            if (candidate.category and name is None) or (
+                name is None
+                and candidate.action in (TriageAction.KEEP, TriageAction.ARCHIVE)
+            ):
+                continue
+            if known not in suggestions:
+                suggestions.append(known)
+        if reason == PendingReason.APPROVAL_REQUIRED:
+            question = f"El agente propone {_names(proposed)}. ¿Lo apruebas?"
+        elif reason == PendingReason.UNCERTAIN and decision.question:
+            question = decision.question
+        else:
+            question = _QUESTIONS[reason]
+        return PendingQuestion(
+            reason=reason, question=question, suggestions=suggestions
+        )
 
     def _destination(self, action: TriageAction) -> LabelChange:
         match action:
@@ -244,21 +375,36 @@ class TriageExecutor:
     async def execute(self, gmail_id: str, decision: TriageDecision) -> TriageOutcome:
         return await self._run(await self._planner.plan(gmail_id, decision))
 
-    async def send_unmatched(self, gmail_id: str) -> TriageOutcome:
-        """No rule matched and there is no agent: label for review and archive."""
-        outcome = await self._run(
-            await self._planner.plan_review(gmail_id, "no keyword rule matched")
+    async def execute_answer(
+        self, gmail_id: str, decision: TriageDecision
+    ) -> TriageOutcome:
+        """The user's answer to a pending decision."""
+        return await self._run(await self._planner.plan_answer(gmail_id, decision))
+
+    async def send_unmatched(
+        self, gmail_id: str, reason: str = "no keyword rule matched"
+    ) -> TriageOutcome:
+        """No rule matched and the agent does not run: label for review and archive."""
+        outcome = await self._run(await self._planner.plan_review(gmail_id, reason))
+        log.info(
+            "triage.no_match",
+            reason=reason,
+            status=outcome.status,
+            dry_run=self.dry_run,
         )
-        log.info("triage.no_match", status=outcome.status, dry_run=self.dry_run)
         return outcome
 
-    async def flag_for_review(self, gmail_id: str, error: str) -> TriageOutcome:
-        outcome = await self._run(await self._planner.plan_review(gmail_id, error))
+    async def quarantine(
+        self, gmail_id: str, signals: Sequence[GuardrailSignal]
+    ) -> TriageOutcome:
+        outcome = await self._run(
+            await self._planner.plan_quarantine(gmail_id, signals)
+        )
         log.warning(
-            "triage.flagged_for_review",
+            "triage.quarantined",
             gmail_id=gmail_id,
-            reason=error,
-            added_labels=outcome.added_labels,
+            signals=[s.model_dump(mode="json") for s in signals],
+            status=outcome.status,
             dry_run=self.dry_run,
         )
         return outcome
@@ -278,8 +424,11 @@ class TriageExecutor:
         outcome = TriageOutcome(
             gmail_id=plan.gmail_id,
             status=status,
+            source=plan.source,
             dry_run=self.dry_run,
             decision=decision,
+            pending=plan.pending if status == TriageStatus.NEEDS_REVIEW else None,
+            guardrail_signals=list(plan.guardrail_signals),
             category=plan.category,
             added_labels=sorted(change.add),
             removed_labels=sorted(change.remove),
@@ -291,14 +440,17 @@ class TriageExecutor:
                 self._applier.log_event,
                 gmail_id=plan.gmail_id,
                 source=decision.source,
-                category=plan.category or decision.category,
+                category=plan.category,
                 action=decision.action,
                 mark_as_read=decision.mark_as_read,
                 confidence=decision.confidence,
-                reasoning=decision.reasoning,
+                # Texts of the agent (and unknown categories) are only stored.
+                reasoning=decision.reasoning
+                if decision.source == DecisionSource.KEYWORD
+                else None,
                 status=status,
                 dry_run=self.dry_run,
-                review_reason=plan.review_reason,
+                pending_reason=plan.pending.reason if plan.pending else None,
                 added_labels=outcome.added_labels,
                 removed_labels=outcome.removed_labels,
                 labels_to_create=outcome.labels_to_create,
@@ -306,6 +458,8 @@ class TriageExecutor:
         return outcome
 
     def _status(self, plan: TriagePlan) -> TriageStatus:
+        if plan.guardrail_signals:
+            return TriageStatus.QUARANTINED
         if plan.needs_review:
             return TriageStatus.NEEDS_REVIEW
         return TriageStatus.DRY_RUN if self.dry_run else TriageStatus.APPLIED
@@ -314,92 +468,129 @@ class TriageExecutor:
 # --- Pipeline -----------------------------------------------------------------------------
 
 
+@dataclass
+class AgentUsage:
+    """The agent in one run: calls left and whether Claude is available."""
+
+    max_calls: int
+    calls: int = 0
+    over_limit: int = 0
+    failure: ClaudeAgentUnavailable | None = None
+
+    def take_call(self) -> bool:
+        if self.calls >= self.max_calls:
+            self.over_limit += 1
+            return False
+        self.calls += 1
+        return True
+
+
+@dataclass(frozen=True)
+class AgentPath:
+    """What happens to the emails no rule matches when the agent is enabled."""
+
+    agent: EmailClassificationAgent
+    guardrails: Sequence[Guardrail]
+    executor: TriageExecutor
+    usage: AgentUsage
+    concurrency: int = 3
+    semaphore: asyncio.Semaphore = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "semaphore", asyncio.Semaphore(self.concurrency))
+
+
 class EmailTriagePipeline:
-    """Without `agent` (keyword-only mode), unmatched emails go to review."""
+    """One run. Without `agent_path`, unmatched emails go to review."""
 
     def __init__(
         self,
         *,
         processing: EmailProcessingService,
-        executor: TriageExecutor,
-        agent: EmailClassificationAgent | None = None,
-        concurrency: int = 3,
+        rules_executor: TriageExecutor,
+        agent_path: AgentPath | None = None,
     ) -> None:
         self._processing = processing
-        self._agent = agent
-        self._executor = executor
-        self._semaphore = asyncio.Semaphore(concurrency)
+        self._rules_executor = rules_executor
+        self._agent_path = agent_path
 
     @property
-    def dry_run(self) -> bool:
-        return self._executor.dry_run
+    def rules_dry_run(self) -> bool:
+        return self._rules_executor.dry_run
+
+    @property
+    def agent_usage(self) -> AgentUsage | None:
+        return self._agent_path.usage if self._agent_path else None
 
     async def triage(self, email: EmailLike, *, user_id: str) -> TriageOutcome:
-        """Classify and file one email. Failures reading/classifying are raised."""
-        with structlog.contextvars.bound_contextvars(gmail_id=email.gmail_id):
+        """Classify and file one email. Failures reading it are raised, and so is
+        ClaudeAgentUnavailable: then nothing was decided about this email."""
+        gmail_id = email.gmail_id
+        with structlog.contextvars.bound_contextvars(gmail_id=gmail_id):
             result = await self._processing.process(email)
             decision = keyword_decision(result)
             if decision is not None:
-                outcome = await self._executor.execute(email.gmail_id, decision)
+                outcome = await self._rules_executor.execute(gmail_id, decision)
                 return outcome.model_copy(
                     update={"classification": _best(result.classifications)}
                 )
-            if self._agent is None:
-                return await self._executor.send_unmatched(email.gmail_id)
-            async with self._semaphore:
-                return await self._classify_with_agent(
-                    self._agent, email.gmail_id, user_id
-                )
+            path = self._agent_path
+            if path is None:
+                return await self._rules_executor.send_unmatched(gmail_id)
+
+            # Before anything about the agent, also when it cannot be called.
+            signals = [
+                signal
+                for guardrail in path.guardrails
+                for signal in await guardrail.inspect(email)
+            ]
+            if signals:
+                return await path.executor.quarantine(gmail_id, signals)
+            async with path.semaphore:
+                if path.usage.failure is not None:
+                    raise path.usage.failure
+                if path.usage.take_call():
+                    return await self._classify_with_agent(path, email, user_id)
+                if path.usage.over_limit == 1:  # once per run
+                    log.warning(
+                        "triage.agent.limit_reached", limit=path.usage.max_calls
+                    )
+            return await self._rules_executor.send_unmatched(
+                gmail_id, "no agent calls left in this run"
+            )
 
     async def _classify_with_agent(
-        self, agent: EmailClassificationAgent, gmail_id: str, user_id: str
+        self, path: AgentPath, email: EmailLike, user_id: str
     ) -> TriageOutcome:
+        gmail_id = email.gmail_id
         with agent_run(AGENT_ID, user_id=user_id) as run:
             try:
-                decision = await agent.classify(user_id, gmail_id)
-            except (AgentClassificationError, ClaudeAgentError) as exc:
+                decision = await path.agent.classify(user_id, email)
+            except ClaudeAgentUnavailable as exc:
+                path.usage.failure = path.usage.failure or exc  # first cause wins
+                raise
+            except AgentClassificationError as exc:
+                # Only this email: it stays in INBOX and is tried again.
                 log.exception("agent.classification.failed", error=exc.message)
                 run.set_status(AgentRunStatus.FAILED, error=exc.message)
-                outcome = await self._executor.flag_for_review(gmail_id, exc.message)
-            else:
-                outcome = await self._executor.execute(gmail_id, decision)
-                run.set_status(
-                    AgentRunStatus.NEEDS_REVIEW
-                    if outcome.needs_review
-                    else AgentRunStatus.COMPLETED
-                )
-            return outcome.model_copy(update={"run_id": run.run_id})
-
-    async def triage_many(
-        self, emails: Iterable[EmailLike], *, user_id: str
-    ) -> list[TriageOutcome]:
-        """Like triage(), but one failing email does not stop the others."""
-        emails = list(emails)
-
-        async def run(email: EmailLike) -> TriageOutcome:
-            try:
-                return await self.triage(email, user_id=user_id)
-            except Exception as exc:
-                log.exception("triage.failed", gmail_id=email.gmail_id)
                 return TriageOutcome(
-                    gmail_id=email.gmail_id,
+                    gmail_id=gmail_id,
                     status=TriageStatus.FAILED,
-                    dry_run=self.dry_run,
-                    error=str(exc),
+                    source=DecisionSource.AGENT,
+                    dry_run=path.executor.dry_run,
+                    error=exc.message,
+                    run_id=run.run_id,
                 )
-
-        with structlog.contextvars.bound_contextvars(batch_id=uuid4().hex):
-            log.info("triage.batch.started", emails=len(emails), user_id=user_id)
-            start = time.perf_counter()
-            # gather copies the current context into each task: batch_id included.
-            outcomes = list(await asyncio.gather(*(run(email) for email in emails)))
-            statuses = Counter(outcome.status.value for outcome in outcomes)
-            log.info(
-                "triage.batch.finished",
-                duration_ms=round((time.perf_counter() - start) * 1000),
-                **{f"{status}_count": count for status, count in statuses.items()},
+            if decision.ask_reason == AskReason.MANIPULATION_SUSPECTED:
+                log.warning("agent.manipulation_suspected", gmail_id=gmail_id)
+            outcome = await path.executor.execute(gmail_id, decision)
+            run.set_status(
+                {
+                    TriageStatus.NEEDS_REVIEW: AgentRunStatus.NEEDS_REVIEW,
+                    TriageStatus.FAILED: AgentRunStatus.FAILED,
+                }.get(outcome.status, AgentRunStatus.COMPLETED)
             )
-        return outcomes
+            return outcome.model_copy(update={"run_id": run.run_id})
 
 
 def _best(
@@ -408,66 +599,103 @@ def _best(
     return classifications[0] if classifications else None
 
 
+# --- Wiring ---------------------------------------------------------------------------------
+
+
+class _Wiring:
+    """Shared by the runs and the user's answers, so both plan and apply alike."""
+
+    def __init__(
+        self, gmail: GmailClient, rules: Sequence[KeywordRule], config: Settings
+    ) -> None:
+        self._gmail = gmail
+        self._labels = GmailLabels(ReadOnlyGmail(gmail))
+        names = (
+            *(rule.label for rule in rules),
+            *config.email_triage_agent_extra_categories,
+        )
+        internal = config.email_triage_internal_labels
+        self.categories = CategoryResolver(
+            self._labels,
+            rule_labels=lambda: names,
+            internal_labels=internal,
+            user_labels=False,
+        )
+        self.planner = TriagePlanner(
+            categories=self.categories,
+            user_categories=CategoryResolver(
+                self._labels, rule_labels=lambda: names, internal_labels=internal
+            ),
+            labels=LabelPlanner(self._labels),
+            trash_label=config.email_triage_trash_label,
+            review_label=config.email_triage_review_label,
+            quarantine_label=config.email_triage_quarantine_label,
+            min_confidence=config.email_triage_min_confidence,
+            approval_actions=config.email_triage_actions_requiring_approval,
+        )
+
+    def executor(self, *, dry_run: bool) -> TriageExecutor:
+        """The single place where a Gmail writer may exist: never in a dry run."""
+        applier: PlanApplier = (
+            DryRunApplier()
+            if dry_run
+            else GmailPlanApplier(GmailWriter(self._gmail, self._labels))
+        )
+        return TriageExecutor(self.planner, applier)
+
+
 def build_triage_pipeline(
     *,
     gmail: GmailClient,
     rules: Sequence[KeywordRule],
-    dry_run: bool,
+    mode: RunMode,
     agent_client: ClaudeAgentClient | None = None,
     config: Settings = settings,
 ) -> EmailTriagePipeline:
     """Wire one triage run from a snapshot of the rules.
 
-    The single place where the Gmail writer may exist: with dry_run=True it is
-    not built, and planning, classification and the applier only get a
-    ReadOnlyGmail. Without `agent_client` the pipeline is keyword-only.
+    Each origin gets its own executor, real or dry (see _Wiring.executor). The
+    agent, its tools and the guardrails never get a Gmail client.
     """
-    rule_labels = tuple(rule.label for rule in rules)
+    wiring = _Wiring(gmail, rules, config)
     processing = EmailProcessingService([KeywordClassifier(rules)])
-    labels = GmailLabels(ReadOnlyGmail(gmail))
-    planner = TriagePlanner(
-        categories=CategoryResolver(
-            labels,
-            rule_labels=lambda: rule_labels,
-            internal_labels=[
-                config.email_triage_trash_label,
-                config.email_triage_review_label,
-            ],
-        ),
-        labels=LabelPlanner(labels),
-        trash_label=config.email_triage_trash_label,
-        review_label=config.email_triage_review_label,
-        min_confidence=config.email_triage_min_confidence,
-    )
-    applier: PlanApplier = (
-        DryRunApplier() if dry_run else GmailPlanApplier(GmailWriter(gmail, labels))
-    )
-
-    agent: EmailClassificationAgent | None = None
-    if agent_client is not None:
-        if dry_run:
-            # The agent's tools are built on GmailActions, which can write.
-            raise ValueError(
-                "dry runs are keyword-only: the agent is not supported yet"
-            )
-        actions = GmailActions(
-            gmail,
-            trash_label=config.email_triage_trash_label,
-            review_label=config.email_triage_review_label,
-            rule_labels=lambda: rule_labels,
-            labels=labels,
-        )
+    agent_path: AgentPath | None = None
+    if mode.agent_enabled:
+        if agent_client is None:
+            raise ValueError("the triage agent is enabled but there is no client")
+        names = [rule.label for rule in rules]
         agent = EmailClassificationAgent(
             agent_client,
-            lambda gmail_id: build_triage_tools_server(
-                gmail=gmail, actions=actions, processing=processing, scope={gmail_id}
+            lambda email: build_read_tools_server(
+                emails=SingleEmail(email),
+                categories=wiring.categories.available,
+                processing=processing,
             ),
-            max_turns=config.email_triage_max_turns,
+            categories=list(
+                dict.fromkeys([*names, *config.email_triage_agent_extra_categories])
+            ),
+            config=config,
         )
-
+        agent_path = AgentPath(
+            agent=agent,
+            guardrails=[PromptInjectionGuardrail()],
+            executor=wiring.executor(dry_run=mode.agent_dry_run),
+            usage=AgentUsage(max_calls=config.email_triage_max_agent_calls_per_run),
+            concurrency=config.email_triage_concurrency,
+        )
     return EmailTriagePipeline(
         processing=processing,
-        agent=agent,
-        executor=TriageExecutor(planner, applier),
-        concurrency=config.email_triage_concurrency,
+        rules_executor=wiring.executor(dry_run=mode.rules_dry_run),
+        agent_path=agent_path,
     )
+
+
+def build_answer_executor(
+    *,
+    gmail: GmailClient,
+    rules: Sequence[KeywordRule],
+    mode: RunMode,
+    config: Settings,
+) -> TriageExecutor:
+    """For the user's answers to pending decisions, in the mode of the agent."""
+    return _Wiring(gmail, rules, config).executor(dry_run=mode.agent_dry_run)

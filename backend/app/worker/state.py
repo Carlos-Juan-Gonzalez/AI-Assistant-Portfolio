@@ -1,5 +1,6 @@
 """State of the worker tasks: one row per task and mode (dry run or real)."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
@@ -27,6 +28,18 @@ class WorkerRunStatus(StrEnum):
     INTERRUPTED = "interrupted"  # asked to stop before finishing
 
 
+class WorkerFailureReason(StrEnum):
+    CLAUDE_UNAVAILABLE = "claude_unavailable"  # cause: UnavailableCause
+    GMAIL_UNAVAILABLE = "gmail_unavailable"  # cause: type of the error
+    ERROR = "error"  # anything else; cause: type of the error
+
+
+@dataclass(frozen=True)
+class WorkerFailure:
+    reason: WorkerFailureReason
+    cause: str
+
+
 _STATUSES = ", ".join(f"'{status.value}'" for status in WorkerRunStatus)
 
 
@@ -49,6 +62,10 @@ class WorkerState(IdTimestampMixin, Base):
     last_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_status: Mapped[str] = mapped_column(String(16))
     last_error: Mapped[str | None] = mapped_column(Text)
+    # The last failed pass; kept after the next good ones, unlike last_error.
+    last_failure_reason: Mapped[str | None] = mapped_column(String(32))
+    last_failure_cause: Mapped[str | None] = mapped_column(String(64))
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class WorkerStateRepository:
@@ -89,14 +106,21 @@ class WorkerStateRepository:
         at: datetime,
         status: WorkerRunStatus,
         error: str | None = None,
+        failure: WorkerFailure | None = None,
         successful_run: datetime | None = None,
     ) -> None:
         """`successful_run` moves last_successful_run forward, never back."""
-        values = {
+        values: dict[str, object] = {
             "last_finished_at": at,
             "last_status": status.value,
             "last_error": error,
         }
+        if failure is not None:
+            values |= {
+                "last_failure_reason": failure.reason.value,
+                "last_failure_cause": failure.cause[:64],
+                "last_failure_at": at,
+            }
         stmt = (
             update(WorkerState)
             .where(WorkerState.task == task, WorkerState.dry_run.is_(dry_run))

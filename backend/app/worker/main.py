@@ -3,8 +3,9 @@
     python -m app.worker.main           # loop, WORKER_TRIAGE_INTERVAL_MINUTES
     python -m app.worker.main --once    # a single pass; exit code 1 if it fails
 
-It asks for real runs, but while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false
-every pass is a dry run. A failed pass is logged and tried again after the
+It asks for real runs, but what each origin does in Gmail depends on its
+setting: EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS (rules) and
+EMAIL_TRIAGE_APPLY_AGENT_ACTIONS (agent, if it is enabled). A failed pass is logged and tried again after the
 interval. SIGTERM and SIGINT finish the emails in progress and close cleanly.
 It does not run migrations.
 """
@@ -19,7 +20,7 @@ import httpx
 
 from app.core.config import Settings, settings
 from app.core.exceptions import DomainError
-from app.core.logging import get_logger, setup_logging
+from app.core.logging import WORKER_AGENT_LOG_FILE, get_logger, setup_logging
 from app.db.session import create_engine_and_session_factory
 from app.worker.jobs import run_inbox_triage
 from app.worker.state import WorkerRunStatus
@@ -88,6 +89,8 @@ async def run_worker(config: Settings = settings, *, once: bool = False) -> bool
         once=once,
         interval_minutes=config.worker_triage_interval_minutes,
         triage_applies_to_gmail=config.email_triage_apply_keyword_actions,
+        triage_agent_enabled=config.email_triage_agent_enabled,
+        triage_agent_applies_to_gmail=config.email_triage_apply_agent_actions,
     )
     engine, session_factory = create_engine_and_session_factory(config.database_url)
     try:
@@ -107,7 +110,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Email triage worker.")
     parser.add_argument("--once", action="store_true", help="a single pass, then exit")
     args = parser.parse_args()
-    setup_logging(log_dir=None)
+    setup_logging(agent_log_file=WORKER_AGENT_LOG_FILE)
     succeeded = asyncio.run(run_worker(once=args.once))
     if args.once and not succeeded:
         sys.exit(1)

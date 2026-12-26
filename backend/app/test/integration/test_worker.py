@@ -16,6 +16,7 @@ from app.modules.email_processing.exceptions import TriageAlreadyRunning
 from app.modules.email_processing.models import TriageResult
 from app.modules.email_processing.repository import TriageResultRepository
 from app.modules.email_processing.run_lock import TriageRunLock
+from app.modules.email_processing.run_mode import AGENT_SOURCES, RULE_SOURCES
 from app.test.integration.conftest import ClientFactory, FakeGmailClient, with_settings
 from app.worker.jobs import INBOX_TRIAGE_TASK, WINDOW_OVERLAP, run_inbox_triage
 from app.worker.state import WorkerRunStatus, WorkerState, WorkerStateRepository
@@ -195,8 +196,9 @@ async def test_attempts_and_settled_emails_per_mode(session_factory: Sessions) -
                 mark_as_read=False,
             )
         )
-    assert await repository.failed_attempts(dry_run=False) == {"a": 2}
-    assert await repository.failed_attempts(dry_run=True) == {"c": 1}
+    dry = RULE_SOURCES | AGENT_SOURCES
+    assert await repository.failed_attempts(frozenset()) == {"a": 2}
+    assert await repository.failed_attempts(dry) == {"c": 1}
     ids = ["a", "b", "c"]
-    assert await repository.settled_gmail_ids(ids, dry_run=False) == {"b"}
-    assert await repository.settled_gmail_ids(ids, dry_run=True) == {"a"}
+    assert await repository.settled_gmail_ids(ids, frozenset()) == {"b"}
+    assert await repository.settled_gmail_ids(ids, dry) == {"a", "b"}

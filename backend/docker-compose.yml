@@ -35,8 +35,8 @@ services:
       - personal-ai-network
     restart: unless-stopped
 
-  # Periodic inbox triage (same image as the API). Dry runs while
-  # EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false. It does not run migrations.
+  # Periodic inbox triage (same image as the API). Dry runs while the
+  # EMAIL_TRIAGE_APPLY_*_ACTIONS settings are false. It does not run migrations.
   worker:
     image: personal-ai-backend
     build:
@@ -50,15 +50,22 @@ services:
     environment:
       GMAIL_CREDENTIALS_FILE: /app/secrets/credentials.json
       GMAIL_TOKEN_FILE: /app/secrets/token.json
+      CLAUDE_AGENT_DATA_DIR: /app/data/claude_agent
       LOG_FORMAT: json
+      LOG_DIR: /app/logs
     volumes:
       - ../secrets:/app/secrets
+      # Its own agent data (session transcripts), not shared with the API.
+      - claude_agent_worker_data:/app/data/claude_agent
+      # Its agent log is agents-worker.jsonl: never the same file as the API.
+      - ../logs:/app/logs
     depends_on:
       db:
         condition: service_healthy
     networks:
       - personal-ai-network
-    # Time to finish the emails in progress before Docker kills it.
+    # Time to finish the emails in progress before Docker kills it. Longer than
+    # EMAIL_TRIAGE_AGENT_TIMEOUT_SECONDS.
     stop_grace_period: 60s
     restart: unless-stopped
 
@@ -88,6 +95,8 @@ volumes:
     name: personal-ai-postgres-data
   claude_agent_data:
     name: personal-ai-claude-agent-data
+  claude_agent_worker_data:
+    name: personal-ai-claude-agent-worker-data
 
 networks:
   personal-ai-network:

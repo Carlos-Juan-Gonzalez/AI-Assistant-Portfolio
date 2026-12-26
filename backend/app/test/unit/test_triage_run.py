@@ -1,4 +1,4 @@
-"""Keyword-only triage runs: dry-run safety, processed emails, limit, snapshots."""
+"""Triage runs without the agent: dry-run safety, processed emails, limit, snapshots."""
 
 from typing import Any, cast
 
@@ -9,16 +9,14 @@ from structlog.testing import capture_logs
 from app.core.config import Settings, settings
 from app.integrations.gmail.client import GmailClient
 from app.modules.email_processing import triage as triage_module
+from app.modules.email_processing.run_mode import RunMode, resolve_run_mode
 from app.modules.email_processing.schemas import (
     DecisionSource,
     TriageAction,
     TriageStatus,
 )
 from app.modules.email_processing.triage import build_triage_pipeline
-from app.modules.email_processing.triage_service import (
-    TriageService,
-    resolve_run_mode,
-)
+from app.modules.email_processing.triage_service import TriageService
 from app.test.unit.fakes import (
     REVIEW,
     FakeGmail,
@@ -95,16 +93,13 @@ def test_dry_run_pipeline_never_builds_a_gmail_writer(
         raise AssertionError("GmailWriter built for a dry run")
 
     monkeypatch.setattr(triage_module, "GmailWriter", no_writer)
-    built = build_triage_pipeline(
-        gmail=cast(GmailClient, WriteForbiddenGmail()), rules=[INVOICE], dry_run=True
-    )
-    assert built.dry_run
+    gmail = cast(GmailClient, WriteForbiddenGmail())
+    dry = RunMode(requested_dry_run=True, rules_dry_run=True, agent_dry_run=True)
+    built = build_triage_pipeline(gmail=gmail, rules=[INVOICE], mode=dry)
+    assert built.rules_dry_run
+    real = RunMode(requested_dry_run=False, rules_dry_run=False, agent_dry_run=True)
     with pytest.raises(AssertionError):
-        build_triage_pipeline(
-            gmail=cast(GmailClient, WriteForbiddenGmail()),
-            rules=[INVOICE],
-            dry_run=False,
-        )
+        build_triage_pipeline(gmail=gmail, rules=[INVOICE], mode=real)
 
 
 # --- Planning and dry runs never write ---------------------------------------------------------
@@ -115,7 +110,13 @@ async def test_planning_only_reads_even_when_labels_are_missing() -> None:
     executor = triage_executor(gmail, [INVOICE], dry_run=True)
 
     outcome = await executor.execute(
-        "m1", decision(category="invoice", action=TriageAction.TRASH, mark_as_read=True)
+        "m1",
+        decision(
+            category="invoice",
+            action=TriageAction.TRASH,
+            mark_as_read=True,
+            source=DecisionSource.KEYWORD,
+        ),
     )
 
     assert gmail.write_attempts == []
@@ -129,7 +130,7 @@ async def test_planning_only_reads_even_when_labels_are_missing() -> None:
 async def test_dry_run_review_plan_does_not_write() -> None:
     gmail = WriteForbiddenGmail()
     executor = triage_executor(gmail, [INVOICE], dry_run=True)
-    outcome = await executor.flag_for_review("m1", "agent failed")
+    outcome = await executor.send_unmatched("m1", "agent failed")
     assert gmail.write_attempts == []
     assert outcome.status == TriageStatus.NEEDS_REVIEW
     assert outcome.labels_to_create == ["Assistant/Review"]

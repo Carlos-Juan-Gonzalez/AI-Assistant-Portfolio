@@ -1,8 +1,16 @@
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +25,7 @@ from app.modules.email_processing.models import (
     UQ_GROUP_SIGNAL,
     KeywordRuleGroup,
     KeywordRuleSignal,
+    PendingDecision,
     TriageResult,
 )
 from app.modules.email_processing.rules.keyword_rules import (
@@ -24,6 +33,8 @@ from app.modules.email_processing.rules.keyword_rules import (
     check_group_state,
 )
 from app.modules.email_processing.schemas import (
+    DecisionSource,
+    DecisionStatus,
     Signal,
     SignalRef,
     TriageResultFilters,
@@ -32,7 +43,13 @@ from app.modules.email_processing.schemas import (
 
 # Results that mean "Gmail was really modified": those emails are skipped by
 # later runs unless they ask to reprocess.
-APPLIED_STATUSES = (TriageStatus.APPLIED, TriageStatus.NEEDS_REVIEW)
+APPLIED_STATUSES = (
+    TriageStatus.APPLIED,
+    TriageStatus.NEEDS_REVIEW,
+    TriageStatus.QUARANTINED,
+)
+# First key of the advisory lock that serialises the results of one email.
+EMAIL_LOCK_KEY = 7_214_002
 
 
 # Gap left after the last group when no priority is given.
@@ -264,6 +281,27 @@ class KeywordRuleRepository(BaseRepository[KeywordRuleGroup]):
         return group
 
 
+# --- Triage results ---------------------------------------------------------------------
+
+
+def _applied() -> ColumnElement[bool]:
+    return and_(
+        TriageResult.dry_run.is_(False),
+        TriageResult.status.in_([status.value for status in APPLIED_STATUSES]),
+    )
+
+
+def _dry_result() -> ColumnElement[bool]:
+    return and_(
+        TriageResult.dry_run.is_(True),
+        TriageResult.status != TriageStatus.FAILED.value,
+    )
+
+
+def _from(sources: Collection[DecisionSource]) -> ColumnElement[bool]:
+    return TriageResult.source.in_([source.value for source in sources])
+
+
 class TriageResultRepository(BaseRepository[TriageResult]):
     model = TriageResult
 
@@ -275,8 +313,7 @@ class TriageResultRepository(BaseRepository[TriageResult]):
             select(TriageResult.gmail_id)
             .where(
                 TriageResult.gmail_id.in_(list(gmail_ids)),
-                TriageResult.dry_run.is_(False),
-                TriageResult.status.in_([status.value for status in APPLIED_STATUSES]),
+                _applied(),
             )
             .distinct()
         )
@@ -284,28 +321,45 @@ class TriageResultRepository(BaseRepository[TriageResult]):
             return set((await session.scalars(stmt)).all())
 
     async def settled_gmail_ids(
-        self, gmail_ids: Collection[str], *, dry_run: bool
+        self, gmail_ids: Collection[str], dry_sources: Collection[DecisionSource]
     ) -> set[str]:
-        """The given emails that a worker pass of this mode has nothing left to do with."""
-        if not dry_run:
-            return await self.applied_gmail_ids(gmail_ids)
+        """The given emails that a worker pass has nothing left to do with.
+
+        Applied in Gmail, or with a dry result of an origin that is still in
+        dry run (`dry_sources`, see RunMode).
+        """
         if not gmail_ids:
             return set()
         stmt = select(TriageResult.gmail_id).where(
             TriageResult.gmail_id.in_(list(gmail_ids)),
-            TriageResult.dry_run.is_(True),
-            TriageResult.status != TriageStatus.FAILED.value,
+            or_(_applied(), and_(_dry_result(), _from(dry_sources))),
         )
         async with self._session_factory() as session:
             return set((await session.scalars(stmt)).all())
 
-    async def failed_attempts(self, *, dry_run: bool) -> dict[str, int]:
-        """Failures per email in this mode, only of emails still not settled."""
+    async def outdated_dry_ids(
+        self, dry_sources: Collection[DecisionSource]
+    ) -> set[str]:
+        """Emails never applied, with a dry result of an origin that may write now."""
+        applied = select(TriageResult.gmail_id).where(_applied())
+        stmt = select(TriageResult.gmail_id).where(
+            _dry_result(),
+            ~_from(dry_sources),
+            TriageResult.gmail_id.not_in(applied),
+        )
+        async with self._session_factory() as session:
+            return set((await session.scalars(stmt)).all())
+
+    async def failed_attempts(
+        self, dry_sources: Collection[DecisionSource]
+    ) -> dict[str, int]:
+        """Failures per email in the current mode of their origin, only of
+        emails still not settled."""
         failed = (
             select(TriageResult.gmail_id, func.count().label("attempts"))
             .where(
-                TriageResult.dry_run.is_(dry_run),
                 TriageResult.status == TriageStatus.FAILED.value,
+                TriageResult.dry_run == _from(dry_sources),
             )
             .group_by(TriageResult.gmail_id)
         )
@@ -313,8 +367,57 @@ class TriageResultRepository(BaseRepository[TriageResult]):
             attempts = {
                 row.gmail_id: row.attempts for row in await session.execute(failed)
             }
-        settled = await self.settled_gmail_ids(attempts, dry_run=dry_run)
+        settled = await self.settled_gmail_ids(attempts, dry_sources)
         return {id: count for id, count in attempts.items() if id not in settled}
+
+    async def save(
+        self, result: TriageResult, decision: PendingDecision | None = None
+    ) -> PendingDecision | None:
+        """The result and its question for the user, together.
+
+        A new result makes the open question of the same email out of date,
+        except that a dry run never touches a question of a real one: then the
+        dry question is not stored either, and None is returned.
+        """
+        async with self._session_factory() as session:
+            session.add(result)
+            if result.status != TriageStatus.FAILED:
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            EMAIL_LOCK_KEY, func.hashtext(result.gmail_id)
+                        )
+                    )
+                )
+                outdated = (
+                    update(PendingDecision)
+                    .where(
+                        PendingDecision.gmail_id == result.gmail_id,
+                        PendingDecision.status == DecisionStatus.PENDING.value,
+                    )
+                    .values(status=DecisionStatus.SUPERSEDED.value)
+                )
+                if result.dry_run:
+                    outdated = outdated.where(PendingDecision.dry_run.is_(True))
+                await session.execute(outdated)
+            if decision is not None:
+                still_open = await session.scalar(
+                    select(PendingDecision.id).where(
+                        PendingDecision.gmail_id == result.gmail_id,
+                        PendingDecision.status == DecisionStatus.PENDING.value,
+                    )
+                )
+                if still_open is not None:
+                    decision = None
+                else:
+                    await session.flush()
+                    decision.result_id = result.id
+                    session.add(decision)
+            await session.commit()
+            await session.refresh(result)
+            if decision is not None:
+                await session.refresh(decision)
+            return decision
 
     async def search(
         self, filters: TriageResultFilters, *, offset: int = 0, limit: int = 50
@@ -352,3 +455,63 @@ class TriageResultRepository(BaseRepository[TriageResult]):
             items = (await session.scalars(items_stmt)).all()
             total = await session.scalar(count_stmt) or 0
         return items, total
+
+
+@dataclass
+class DecisionClaim:
+    """A decision locked for the user's answer (None: it does not exist)."""
+
+    decision: PendingDecision | None
+    _session: AsyncSession
+
+    async def resolve(self, result: TriageResult) -> PendingDecision:
+        """Stores the answer and its result together, and releases the lock."""
+        decision = self.decision
+        assert decision is not None
+        self._session.add(result)
+        await self._session.flush()
+        decision.status = DecisionStatus.RESOLVED.value
+        decision.resolved_at = datetime.now(UTC)
+        decision.resolution_category = result.category
+        decision.resolution_action = result.action
+        decision.resolution_mark_as_read = result.mark_as_read
+        decision.resolution_dry_run = result.dry_run
+        decision.resolution_result_id = result.id
+        await self._session.commit()
+        await self._session.refresh(decision)
+        return decision
+
+
+class PendingDecisionRepository(BaseRepository[PendingDecision]):
+    """Questions are created with their result (TriageResultRepository.save)."""
+
+    model = PendingDecision
+
+    async def search(
+        self, status: DecisionStatus | None, *, offset: int = 0, limit: int = 50
+    ) -> tuple[Sequence[PendingDecision], int]:
+        """Newest first, with the total count for pagination."""
+        stmt = select(PendingDecision)
+        count = select(func.count()).select_from(PendingDecision)
+        if status is not None:
+            stmt = stmt.where(PendingDecision.status == status.value)
+            count = count.where(PendingDecision.status == status.value)
+        stmt = stmt.order_by(
+            PendingDecision.created_at.desc(), PendingDecision.id.desc()
+        )
+        async with self._session_factory() as session:
+            items = (await session.scalars(stmt.offset(offset).limit(limit))).all()
+            total = await session.scalar(count) or 0
+        return items, total
+
+    @asynccontextmanager
+    async def claim(self, decision_id: int) -> AsyncGenerator[DecisionClaim]:
+        """Locks the decision (FOR UPDATE) until resolve() or the end of the
+        block; without resolve() nothing changes."""
+        stmt = (
+            select(PendingDecision)
+            .where(PendingDecision.id == decision_id)
+            .with_for_update()
+        )
+        async with self._session_factory() as session:
+            yield DecisionClaim(await session.scalar(stmt), session)

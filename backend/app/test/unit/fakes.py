@@ -1,5 +1,6 @@
 """Fakes shared by the email triage and logging unit tests."""
 
+import asyncio
 import base64
 import re
 from collections import Counter
@@ -16,17 +17,16 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from app.integrations.gmail.client import GmailClient, GmailMessageRef, ReadOnlyGmail
-from app.modules.email_processing.actions import (
-    CategoryResolver,
-    GmailLabels,
-    GmailWriter,
-    LabelPlanner,
-)
+from claude_agent_sdk import ResultMessage
+
+from app.core.config import Settings, settings
+from app.integrations.claude_agent.client import ClaudeAgentClient
+from app.integrations.gmail.client import GmailClient, GmailMessageRef
 from app.modules.email_processing.agent import EmailClassificationAgent
 from app.modules.email_processing.classifiers.keyword import KeywordClassifier
 from app.modules.email_processing.exceptions import TriageAlreadyRunning
-from app.modules.email_processing.models import TriageResult
+from app.modules.email_processing.guardrails.base import Guardrail
+from app.modules.email_processing.models import PendingDecision, TriageResult
 from app.modules.email_processing.repository import (
     APPLIED_STATUSES,
     KeywordRuleRepository,
@@ -34,6 +34,7 @@ from app.modules.email_processing.repository import (
 )
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.run_lock import TriageRunLock
+from app.modules.email_processing.run_mode import RunMode
 from app.modules.email_processing.schemas import (
     DecisionSource,
     Signal,
@@ -42,19 +43,19 @@ from app.modules.email_processing.schemas import (
     TriageDecision,
     TriageStatus,
 )
-from app.modules.email_processing.service import EmailProcessingService
+from app.modules.email_processing.service import EmailLike, EmailProcessingService
 from app.modules.email_processing.triage import (
-    DryRunApplier,
+    AgentPath,
+    AgentUsage,
     EmailTriagePipeline,
-    GmailPlanApplier,
-    PlanApplier,
     TriageExecutor,
-    TriagePlanner,
+    build_answer_executor,
 )
 from app.modules.emails.schemas import EmailCreate, EmailPartCreate
 
 TRASH = "Assistant/Trash"
 REVIEW = "Assistant/Review"
+QUARANTINE = "Assistant/Quarantine"
 
 
 def signal(value: str, strength: str = "strong", type: str = "text") -> Signal:
@@ -220,15 +221,98 @@ class WriteForbiddenGmail(FakeGmail):
 
 
 class FakeAgent:
+    """EmailClassificationAgent with a fixed answer."""
+
     def __init__(self, result: TriageDecision | Exception) -> None:
         self.result = result
         self.calls: list[str] = []
 
-    async def classify(self, user_id: str, gmail_id: str) -> TriageDecision:
-        self.calls.append(gmail_id)
+    async def classify(self, user_id: str, email: EmailLike) -> TriageDecision:
+        self.calls.append(email.gmail_id)
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+
+def result_message(**kwargs: Any) -> ResultMessage:
+    defaults: dict[str, Any] = {
+        "subtype": "success",
+        "duration_ms": 1,
+        "duration_api_ms": 1,
+        "is_error": False,
+        "num_turns": 3,
+        "session_id": "s1",
+    }
+    return ResultMessage(**(defaults | kwargs))
+
+
+def answer(**kwargs: Any) -> dict[str, Any]:
+    """Structured output of the agent: a sure decision unless told otherwise."""
+    defaults: dict[str, Any] = {
+        "outcome": "decide",
+        "ask_reason": None,
+        "question": "",
+        "suggestions": [],
+        "category": "Personal",
+        "action": "keep",
+        "mark_as_read": False,
+        "confidence": 0.95,
+        "reasoning": "a personal message",
+    }
+    return defaults | kwargs
+
+
+Scripted = dict[str, Any] | ResultMessage | Exception
+
+
+class FakeClaude:
+    """ClaudeAgentClient whose sessions answer by gmail_id (or `default`)."""
+
+    def __init__(self, default: Scripted | None = None, **by_id: Scripted) -> None:
+        self.default = default if default is not None else answer()
+        self.by_id = by_id
+        self.calls: list[str] = []
+        self.options: list[dict[str, Any]] = []
+
+    @asynccontextmanager
+    async def connect(self, user_id: str, **options: Any) -> AsyncGenerator[Any]:
+        self.options.append(options)
+        yield _FakeSession(self)
+
+
+class _FakeSession:
+    def __init__(self, claude: FakeClaude) -> None:
+        self._claude = claude
+        self._gmail_id = ""
+
+    async def query(self, prompt: str) -> None:
+        self._gmail_id = prompt.rpartition("gmail_id=")[2]
+        self._claude.calls.append(self._gmail_id)
+
+    async def receive_response(self) -> AsyncIterator[ResultMessage]:
+        scripted = self._claude.by_id.get(self._gmail_id, self._claude.default)
+        await asyncio.sleep(0)
+        if isinstance(scripted, Exception):
+            raise scripted
+        yield (
+            scripted
+            if isinstance(scripted, ResultMessage)
+            else result_message(structured_output=scripted)
+        )
+
+
+class ForbiddenClaude(FakeClaude):
+    """Fails if any session is opened: the agent must never be reached."""
+
+    @asynccontextmanager
+    async def connect(self, user_id: str, **options: Any) -> AsyncGenerator[Any]:
+        self.calls.append("connect")
+        raise AssertionError("the agent was called")
+        yield
+
+
+def as_claude(claude: FakeClaude) -> ClaudeAgentClient:
+    return cast(ClaudeAgentClient, claude)
 
 
 class FakeRuleRepository:
@@ -248,12 +332,19 @@ class FakeResultRepository:
 
     def __init__(self) -> None:
         self.rows: list[TriageResult] = []
+        self.decisions: list[PendingDecision] = []
 
-    async def create(self, result: TriageResult) -> TriageResult:
+    async def save(
+        self, result: TriageResult, decision: PendingDecision | None = None
+    ) -> PendingDecision | None:
         result.id = len(self.rows) + 1
         result.created_at = result.updated_at = datetime.now(UTC)
         self.rows.append(result)
-        return result
+        if decision is not None:
+            decision.id = len(self.decisions) + 1
+            decision.result_id = result.id
+            self.decisions.append(decision)
+        return decision
 
     async def applied_gmail_ids(self, gmail_ids: Collection[str]) -> set[str]:
         return {
@@ -265,25 +356,39 @@ class FakeResultRepository:
         }
 
     async def settled_gmail_ids(
-        self, gmail_ids: Collection[str], *, dry_run: bool
+        self, gmail_ids: Collection[str], dry_sources: Collection[DecisionSource]
     ) -> set[str]:
-        if not dry_run:
-            return await self.applied_gmail_ids(gmail_ids)
-        return {
+        return await self.applied_gmail_ids(gmail_ids) | {
             row.gmail_id
             for row in self.rows
             if row.gmail_id in gmail_ids
             and row.dry_run
             and row.status != TriageStatus.FAILED
+            and row.source in dry_sources
         }
 
-    async def failed_attempts(self, *, dry_run: bool) -> dict[str, int]:
+    async def outdated_dry_ids(
+        self, dry_sources: Collection[DecisionSource]
+    ) -> set[str]:
+        ids = {
+            row.gmail_id
+            for row in self.rows
+            if row.dry_run
+            and row.status != TriageStatus.FAILED
+            and row.source not in dry_sources
+        }
+        return ids - await self.applied_gmail_ids(ids)
+
+    async def failed_attempts(
+        self, dry_sources: Collection[DecisionSource]
+    ) -> dict[str, int]:
         failed = Counter(
             row.gmail_id
             for row in self.rows
-            if row.dry_run == dry_run and row.status == TriageStatus.FAILED
+            if row.dry_run == (row.source in dry_sources)
+            and row.status == TriageStatus.FAILED
         )
-        settled = await self.settled_gmail_ids(failed, dry_run=dry_run)
+        settled = await self.settled_gmail_ids(failed, dry_sources)
         return {id: count for id, count in failed.items() if id not in settled}
 
 
@@ -339,32 +444,25 @@ def email(
     )
 
 
+def triage_config(**values: Any) -> Settings:
+    """email_triage_<name>=value over the defaults of the tests."""
+    return settings.model_copy(
+        update={f"email_triage_{name}": value for name, value in values.items()}
+    )
+
+
 def triage_executor(
-    gmail: FakeGmail,
-    rules: Sequence[KeywordRule],
-    *,
-    dry_run: bool = False,
-    min_confidence: float = 0.7,
+    gmail: FakeGmail, rules: Sequence[KeywordRule], *, dry_run: bool = False
 ) -> TriageExecutor:
-    """Wired like build_triage_pipeline, on a fake mailbox."""
-    labels = GmailLabels(ReadOnlyGmail(cast(GmailClient, gmail)))
-    planner = TriagePlanner(
-        categories=CategoryResolver(
-            labels,
-            rule_labels=lambda: [rule.label for rule in rules],
-            internal_labels=[TRASH, REVIEW],
+    """The one of a real pipeline, on a fake mailbox."""
+    return build_answer_executor(
+        gmail=cast(GmailClient, gmail),
+        rules=rules,
+        mode=RunMode(
+            requested_dry_run=dry_run, rules_dry_run=dry_run, agent_dry_run=dry_run
         ),
-        labels=LabelPlanner(labels),
-        trash_label=TRASH,
-        review_label=REVIEW,
-        min_confidence=min_confidence,
+        config=triage_config(),
     )
-    applier: PlanApplier = (
-        DryRunApplier()
-        if dry_run
-        else GmailPlanApplier(GmailWriter(cast(GmailClient, gmail), labels))
-    )
-    return TriageExecutor(planner, applier)
 
 
 def pipeline(
@@ -373,9 +471,18 @@ def pipeline(
     rules: Sequence[KeywordRule],
     *,
     dry_run: bool = False,
+    guardrails: Sequence[Guardrail] = (),
 ) -> EmailTriagePipeline:
+    executor = triage_executor(gmail, rules, dry_run=dry_run)
     return EmailTriagePipeline(
         processing=EmailProcessingService([KeywordClassifier(rules)]),
-        agent=cast(EmailClassificationAgent, agent) if agent else None,
-        executor=triage_executor(gmail, rules, dry_run=dry_run),
+        rules_executor=executor,
+        agent_path=AgentPath(
+            agent=cast(EmailClassificationAgent, agent),
+            guardrails=guardrails,
+            executor=executor,
+            usage=AgentUsage(max_calls=50),
+        )
+        if agent
+        else None,
     )

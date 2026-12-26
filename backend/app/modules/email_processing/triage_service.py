@@ -7,20 +7,23 @@
 
 A run:
 
-1. Decides its mode once (resolve_run_mode): dry run unless the caller asks
-   for a real run AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is true. Real runs
-   hold a lock: never two at the same time (TriageRunLock).
+1. Decides its mode once (resolve_run_mode): keyword rules and agent have
+   their own switch, and both are dry unless the caller asks for a real run.
+   Runs that may write hold a lock: never two at the same time (TriageRunLock).
 2. Loads a snapshot of the active keyword rules and builds the pipeline from
-   it (keyword-only: no agent). Rule changes during the run do not affect it.
+   it, with the agent if it is enabled. Rule changes during the run do not
+   affect it.
 3. Selects the emails: every reference is read BEFORE modifying anything,
    since archiving while the pages of INBOX are read would skip emails.
 4. Processes each email (read, classify, plan, apply or only plan) and stores
-   its triage_results row right away, so a real run that stops halfway still
-   records what it wrote to Gmail.
+   its triage_results row right away (with its pending decision, if any), so a
+   real run that stops halfway still records what it wrote to Gmail.
 
 An email that fails is recorded and stays in INBOX. If Gmail itself is not
 available (or the database fails), the run stops and raises: that is nobody's
-failed attempt.
+failed attempt. If Claude is not available the run goes on without the agent:
+the emails it should have read stay in INBOX with no result, and the report
+says so (`agent.unavailable`); the worker does not count that pass as good.
 """
 
 import asyncio
@@ -36,6 +39,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum, auto
 from typing import TypeVar
 from uuid import uuid4
 
@@ -43,7 +47,9 @@ import structlog
 
 from app.core.config import Settings
 from app.core.exceptions import DomainError
-from app.core.logging import get_logger
+from app.core.logging import LogChannel, get_logger
+from app.integrations.claude_agent.client import ClaudeAgentClient
+from app.integrations.claude_agent.exceptions import ClaudeAgentUnavailable
 from app.integrations.gmail.client import (
     GmailClient,
     GmailMessageRef,
@@ -65,10 +71,13 @@ from app.modules.email_processing.repository import (
     KeywordRuleRepository,
     TriageResultRepository,
 )
+from app.modules.email_processing.results import decision_row, result_row
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.modules.email_processing.run_lock import EnsureHeld, TriageRunLock
+from app.modules.email_processing.run_mode import RunMode, resolve_run_mode
 from app.modules.email_processing.schemas import (
     DecisionSource,
+    TriageAgentReport,
     TriageOutcome,
     TriageResultFilters,
     TriageResultPage,
@@ -97,29 +106,6 @@ T = TypeVar("T")
 
 
 @dataclass(frozen=True)
-class RunMode:
-    requested_dry_run: bool
-    dry_run: bool
-
-    @property
-    def forced(self) -> bool:
-        """A real run was requested but the setting does not allow it."""
-        return self.dry_run and not self.requested_dry_run
-
-
-def resolve_run_mode(requested_dry_run: bool, config: Settings) -> RunMode:
-    """The single place where a run's mode is decided.
-
-    EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS=false forces a dry run whatever the
-    request says; when true, the request decides.
-    """
-    return RunMode(
-        requested_dry_run=requested_dry_run,
-        dry_run=requested_dry_run or not config.email_triage_apply_keyword_actions,
-    )
-
-
-@dataclass(frozen=True)
 class _Selection:
     """What a run will process, decided before any change in Gmail."""
 
@@ -129,10 +115,18 @@ class _Selection:
     attempts: Mapping[str, int] | None = None
 
 
+class _Left(Enum):
+    """Emails that end a run without a result."""
+
+    GONE = auto()  # no longer where they were listed
+    AGENT_UNAVAILABLE = auto()  # they needed Claude: still in INBOX
+
+
 @dataclass
 class _Progress:
     rows: dict[int, TriageResult] = field(default_factory=dict)  # by position
     gone: list[str] = field(default_factory=list)  # left the label meanwhile
+    without_agent: list[str] = field(default_factory=list)
     error: Exception | None = None
 
 
@@ -152,6 +146,7 @@ class TriageService:
         results: TriageResultRepository,
         lock: TriageRunLock,
         config: Settings,
+        agent_client: ClaudeAgentClient | None = None,
         pipeline_factory: PipelineFactory = build_triage_pipeline,
     ) -> None:
         self._gmail = gmail
@@ -159,6 +154,7 @@ class TriageService:
         self._results = results
         self._lock = lock
         self._config = config
+        self._agent_client = agent_client
         self._pipeline_factory = pipeline_factory
 
     # --- Runs -------------------------------------------------------------------------
@@ -228,9 +224,12 @@ class TriageService:
         async def select(reader: GmailReader) -> _Selection:
             query = f"after:{int(since.timestamp())}" if since else None
             refs = await _inbox_refs(reader, query)
-            attempts = await self._results.failed_attempts(dry_run=mode.dry_run)
+            attempts = await self._results.failed_attempts(mode.dry_sources)
             limit = self._config.email_triage_max_attempts
             retry = {id for id, count in attempts.items() if count < limit}
+            if not mode.dry_run:
+                # Triaged in dry run by an origin that may write now.
+                retry |= await self._results.outdated_dry_ids(mode.dry_sources)
             listed = {ref.id for ref in refs}
             if since is not None and retry - listed:
                 # Older than the window: only if they are still in INBOX.
@@ -239,13 +238,13 @@ class TriageService:
                     for ref in await _inbox_refs(reader, None)
                     if ref.id in retry - listed
                 ]
-            done = attempts.keys() - retry
+            done = {id for id, count in attempts.items() if count >= limit}
             # Dry runs apply nothing, so the first dry pass goes over the whole
             # inbox and only the next ones skip what already has a dry result.
             if not (mode.dry_run and since is None):
                 for chunk in _slices(refs, REFERENCE_CHUNK_SIZE):
                     done |= await self._results.settled_gmail_ids(
-                        [ref.id for ref in chunk], dry_run=mode.dry_run
+                        [ref.id for ref in chunk], mode.dry_sources
                     )
             return _Selection(
                 pending=[ref for ref in refs if ref.id not in done],
@@ -289,6 +288,9 @@ class TriageService:
                     requested_dry_run=mode.requested_dry_run,
                     dry_run=mode.dry_run,
                     dry_run_forced=mode.forced,
+                    rules_dry_run=mode.rules_dry_run,
+                    agent_enabled=mode.agent_enabled,
+                    agent_dry_run=mode.agent_dry_run,
                     labels=list(labels),
                     active_rules=len(rules),
                     **log_context,
@@ -304,14 +306,29 @@ class TriageService:
 
             rows = [progress.rows[position] for position in sorted(progress.rows)]
             skipped = [*selection.skipped, *progress.gone]
-            left = len(selection.pending) - len(rows) - len(progress.gone)
-            summary = _summary(rows, skipped=len(skipped))
+            left = (
+                len(selection.pending)
+                - len(rows)
+                - len(progress.gone)
+                - len(progress.without_agent)
+            )
+            summary = _summary(
+                rows, skipped=len(skipped), left=len(progress.without_agent)
+            )
+            agent = _agent_report(mode, pipeline, rows, len(progress.without_agent))
+            if agent.unavailable:
+                log.error(
+                    "triage.agent.unavailable",
+                    cause=agent.unavailable_cause,
+                    left_in_inbox=agent.left_in_inbox,
+                )
             log.info(
                 "triage.run.finished" if not left else "triage.run.stopped",
                 dry_run=mode.dry_run,
                 duration_ms=round((time.perf_counter() - start) * 1000),
                 left=left,
                 **summary.model_dump(),
+                agent=agent.model_dump(mode="json", exclude={"message"}),
             )
             if progress.error is not None:
                 raise progress.error
@@ -323,7 +340,9 @@ class TriageService:
             requested_dry_run=mode.requested_dry_run,
             dry_run=mode.dry_run,
             dry_run_forced=mode.forced,
+            rules_dry_run=mode.rules_dry_run,
             summary=summary,
+            agent=agent,
             skipped_gmail_ids=skipped,
             results=[TriageResultRead.model_validate(row) for row in rows],
         )
@@ -331,7 +350,7 @@ class TriageService:
     async def _process_all(
         self,
         selection: _Selection,
-        process: Callable[[GmailMessageRef], Awaitable[TriageResult | None]],
+        process: Callable[[GmailMessageRef], Awaitable[TriageResult | _Left]],
         *,
         ensure_held: EnsureHeld,
         stop: asyncio.Event | None,
@@ -351,8 +370,11 @@ class TriageService:
                 except Exception as exc:  # noqa: BLE001  # stops the run, raised by _run
                     progress.error = progress.error or exc
                     return
-                if row is None:
+                if row is _Left.GONE:
                     progress.gone.append(ref.id)
+                    continue
+                if row is _Left.AGENT_UNAVAILABLE:
+                    progress.without_agent.append(ref.id)
                     continue
                 progress.rows[position] = row
                 self._warn_if_given_up(row, selection.attempts)
@@ -378,10 +400,12 @@ class TriageService:
     def _build_pipeline(
         self, rules: Sequence[KeywordRule], mode: RunMode
     ) -> EmailTriagePipeline:
-        # Keyword-only: no agent_client. With dry_run the factory builds no
-        # Gmail writer at all.
         return self._pipeline_factory(
-            gmail=self._gmail, rules=rules, dry_run=mode.dry_run, config=self._config
+            gmail=self._gmail,
+            rules=rules,
+            mode=mode,
+            agent_client=self._agent_client,
+            config=self._config,
         )
 
     async def _process(
@@ -391,8 +415,8 @@ class TriageService:
         ref: GmailMessageRef,
         batch_id: str,
         labels: Collection[str],
-    ) -> TriageResult | None:
-        """The stored result; None if the email is no longer where it was listed.
+    ) -> TriageResult | _Left:
+        """The stored result, or why there is none.
 
         Raises only what should stop the run (Gmail or database unavailable).
         """
@@ -400,10 +424,14 @@ class TriageService:
         try:
             email = await read_gmail_message(reader, ref.id)
             if not set(labels) <= set(email.label_ids):
-                return None  # the user moved it meanwhile: respect it
+                return _Left.GONE  # the user moved it meanwhile: respect it
             outcome = await pipeline.triage(email, user_id=DEFAULT_USER_ID)
         except GmailMessageNotFound:
-            return None
+            return _Left.GONE
+        except ClaudeAgentUnavailable:
+            # Not a failure of the email: no row and no attempt spent. The run
+            # reports it once (triage.agent.unavailable).
+            return _Left.AGENT_UNAVAILABLE
         except Exception as exc:
             if await _gmail_is_down(reader, exc):
                 raise
@@ -411,20 +439,33 @@ class TriageService:
             outcome = TriageOutcome(
                 gmail_id=ref.id,
                 status=TriageStatus.FAILED,
-                dry_run=pipeline.dry_run,
+                dry_run=pipeline.rules_dry_run,
                 error=exc.message if isinstance(exc, DomainError) else repr(exc),
             )
 
-        row = await self._results.create(_result_row(batch_id, ref, email, outcome))
+        row = result_row(batch_id, ref.id, ref.thread_id, email, outcome)
+        decision = await self._results.save(row, decision_row(row, outcome))
         log.info(
             "triage.result.saved",
             result_id=row.id,
             gmail_id=row.gmail_id,
             status=row.status,
             source=row.source,
-            category=row.category,
+            # An unknown category is text of the agent: stored, not logged.
+            category=outcome.category,
             dry_run=row.dry_run,
         )
+        if decision is not None:
+            log.info(
+                "triage.decision.created",
+                channel=LogChannel.AGENT.value,  # part of the story of run_id
+                run_id=decision.run_id,
+                decision_id=decision.id,
+                result_id=row.id,
+                gmail_id=row.gmail_id,
+                reason=decision.reason,
+                dry_run=decision.dry_run,
+            )
         return row
 
     # --- Results ------------------------------------------------------------------------
@@ -487,53 +528,50 @@ async def _gmail_is_down(reader: GmailReader, exc: Exception) -> bool:
     return False
 
 
-def _summary(rows: Sequence[TriageResult], *, skipped: int) -> TriageRunSummary:
-    failed = sum(row.status == TriageStatus.FAILED for row in rows)
-    no_match = sum(
-        row.source == DecisionSource.NONE and row.status != TriageStatus.FAILED
-        for row in rows
-    )
+def _summary(
+    rows: Sequence[TriageResult], *, skipped: int, left: int
+) -> TriageRunSummary:
+    done = [row for row in rows if row.status != TriageStatus.FAILED]
     return TriageRunSummary(
-        examined=len(rows) + skipped,
+        examined=len(rows) + skipped + left,
         processed=len(rows),
         skipped=skipped,
-        matched=len(rows) - failed - no_match,
-        no_match=no_match,
-        failed=failed,
+        matched=sum(row.source == DecisionSource.KEYWORD for row in done),
+        no_match=sum(row.source == DecisionSource.NONE for row in done),
+        failed=len(rows) - len(done),
     )
 
 
-def _result_row(
-    batch_id: str,
-    ref: GmailMessageRef,
-    email: EmailCreate | None,
-    outcome: TriageOutcome,
-) -> TriageResult:
-    decision = outcome.decision
-    match = outcome.classification
-    return TriageResult(
-        batch_id=batch_id,
-        run_id=outcome.run_id,
-        gmail_id=ref.id,
-        thread_id=email.thread_id if email else ref.thread_id,
-        sender=email.sender if email else None,
-        subject=email.subject if email else None,
-        email_date=email.date if email else None,
-        source=(decision.source if decision else DecisionSource.NONE).value,
-        status=outcome.status.value,
-        dry_run=outcome.dry_run,
-        category=outcome.category or (decision.category if decision else None),
-        rule_group_id=match.rule_id if match else None,
-        matched_keywords=[m.model_dump(mode="json") for m in match.matches]
-        if match
-        else [],
-        score=match.score if match else None,
-        action=decision.action.value if decision else None,
-        mark_as_read=decision.mark_as_read if decision else False,
-        confidence=decision.confidence if decision else None,
-        reasoning=decision.reasoning if decision else None,
-        added_labels=outcome.added_labels,
-        removed_labels=outcome.removed_labels,
-        labels_to_create=outcome.labels_to_create,
-        error=outcome.error,
+def _agent_report(
+    mode: RunMode,
+    pipeline: EmailTriagePipeline,
+    rows: Sequence[TriageResult],
+    left: int,
+) -> TriageAgentReport:
+    usage = pipeline.agent_usage
+    if usage is None:
+        return TriageAgentReport()
+    by_agent = [row.status for row in rows if row.source == DecisionSource.AGENT]
+    message = None
+    if usage.failure is not None:
+        rules = "evaluated (dry run)" if mode.rules_dry_run else "applied"
+        message = (
+            f"{usage.failure.message}. {left} emails stay in INBOX for a later run; "
+            f"the keyword rules were {rules} as usual."
+        )
+    return TriageAgentReport(
+        enabled=True,
+        dry_run=mode.agent_dry_run,
+        calls=usage.calls,
+        classified=sum(
+            status in (TriageStatus.APPLIED, TriageStatus.DRY_RUN)
+            for status in by_agent
+        ),
+        pending_decisions=by_agent.count(TriageStatus.NEEDS_REVIEW),
+        quarantined=sum(row.status == TriageStatus.QUARANTINED for row in rows),
+        over_limit=usage.over_limit,
+        unavailable=usage.failure is not None,
+        unavailable_cause=usage.failure.cause.value if usage.failure else None,
+        left_in_inbox=left,
+        message=message,
     )

@@ -775,7 +775,7 @@
           "triage"
         ],
         "summary": "Run Triage",
-        "description": "Keyword-only triage over Gmail messages.\n\nDry run unless `dry_run=false` AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is\ntrue; `dry_run_forced` tells when a real run was refused by the setting.",
+        "description": "Triage over Gmail messages: keyword rules, then the agent if it is enabled.\n\nWith `dry_run=false`, the rules are applied only if\nEMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is true, and what the agent path decides\nonly if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true; `dry_run_forced` tells\nwhen a real run was refused by the settings. `agent` reports the agent\npath, also when Claude was not available: the rules are applied anyway.",
         "operationId": "run_triage_api_v1_triage_run_post",
         "requestBody": {
           "content": {
@@ -1039,6 +1039,174 @@
         }
       }
     },
+    "/api/v1/triage/decisions": {
+      "get": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "List Decisions",
+        "description": "Questions the agent left for you, newest first.",
+        "operationId": "list_decisions_api_v1_triage_decisions_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/decisions/{decision_id}": {
+      "get": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "Get Decision",
+        "operationId": "get_decision_api_v1_triage_decisions__decision_id__get",
+        "parameters": [
+          {
+            "name": "decision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Decision Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/decisions/{decision_id}/resolve": {
+      "post": {
+        "tags": [
+          "triage"
+        ],
+        "summary": "Resolve Decision",
+        "description": "Answer a pending decision, once (409 if it is already closed).\n\nApplied in Gmail only if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true;\n`resolution_dry_run` tells. 404 if the email no longer exists, 409 if you\nmoved it: in both cases the decision stays pending.",
+        "operationId": "resolve_decision_api_v1_triage_decisions__decision_id__resolve_post",
+        "parameters": [
+          {
+            "name": "decision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Decision Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionResolution"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": [
@@ -1092,14 +1260,321 @@
   },
   "components": {
     "schemas": {
+      "DecisionPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionRead"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "offset",
+          "limit"
+        ],
+        "title": "DecisionPage"
+      },
+      "DecisionRead": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DecisionStatus"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/PendingReason"
+          },
+          "question": {
+            "type": "string",
+            "title": "Question"
+          },
+          "suggestions": {
+            "items": {
+              "$ref": "#/components/schemas/Suggestion"
+            },
+            "type": "array",
+            "title": "Suggestions"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "reasoning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriageAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gmail_id": {
+            "type": "string",
+            "title": "Gmail Id"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          },
+          "sender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          },
+          "email_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email Date"
+          },
+          "result_id": {
+            "type": "integer",
+            "title": "Result Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "resolution_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Category"
+          },
+          "resolution_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriageAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolution_mark_as_read": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Mark As Read"
+          },
+          "resolution_dry_run": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Dry Run"
+          },
+          "resolution_result_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Result Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "status",
+          "reason",
+          "question",
+          "suggestions",
+          "confidence",
+          "reasoning",
+          "category",
+          "action",
+          "gmail_id",
+          "thread_id",
+          "sender",
+          "subject",
+          "email_date",
+          "result_id",
+          "run_id",
+          "dry_run",
+          "resolved_at",
+          "resolution_category",
+          "resolution_action",
+          "resolution_mark_as_read",
+          "resolution_dry_run",
+          "resolution_result_id"
+        ],
+        "title": "DecisionRead"
+      },
+      "DecisionResolution": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 225
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "A category of triage or one of your Gmail labels. Required for keep and archive; an unknown one is an error, never a new label."
+          },
+          "action": {
+            "$ref": "#/components/schemas/TriageAction",
+            "description": "keep and archive: the label and out of INBOX. trash: the pending-trash label, never Gmail's trash.",
+            "default": "keep"
+          },
+          "mark_as_read": {
+            "type": "boolean",
+            "title": "Mark As Read",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DecisionResolution",
+        "description": "The user's answer."
+      },
       "DecisionSource": {
         "type": "string",
         "enum": [
           "keyword",
           "agent",
+          "guardrail",
+          "user",
           "none"
         ],
         "title": "DecisionSource"
+      },
+      "DecisionStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "resolved",
+          "superseded"
+        ],
+        "title": "DecisionStatus"
       },
       "EmailBase": {
         "properties": {
@@ -1533,6 +2008,55 @@
         "title": "GmailCategory",
         "description": "Gmail inbox tabs; they arrive as labels inside `labelIds`."
       },
+      "GuardrailField": {
+        "type": "string",
+        "enum": [
+          "sender",
+          "recipients",
+          "subject",
+          "text",
+          "html"
+        ],
+        "title": "GuardrailField"
+      },
+      "GuardrailSignal": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/GuardrailSignalCode"
+          },
+          "field": {
+            "$ref": "#/components/schemas/GuardrailField"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "field",
+          "count"
+        ],
+        "title": "GuardrailSignal",
+        "description": "Stored in triage_results.guardrail_signals."
+      },
+      "GuardrailSignalCode": {
+        "type": "string",
+        "enum": [
+          "instructions",
+          "role_marker",
+          "tool_mention",
+          "output_dictation",
+          "invisible_characters",
+          "hidden_css",
+          "hidden_font_size",
+          "hidden_color",
+          "encoded_block"
+        ],
+        "title": "GuardrailSignalCode",
+        "description": "What a guardrail found. Never carries the text of the email."
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -1723,6 +2247,18 @@
         "title": "KeywordMatch",
         "description": "A signal found in the email, and where (stored in triage_results)."
       },
+      "PendingReason": {
+        "type": "string",
+        "enum": [
+          "uncertain",
+          "low_confidence",
+          "unknown_category",
+          "manipulation_suspected",
+          "approval_required"
+        ],
+        "title": "PendingReason",
+        "description": "Why the user has to decide (triage_decisions.reason)."
+      },
       "Signal": {
         "properties": {
           "type": {
@@ -1815,6 +2351,28 @@
         ],
         "title": "SignalsAdd"
       },
+      "Suggestion": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "action": {
+            "$ref": "#/components/schemas/TriageAction",
+            "default": "keep"
+          }
+        },
+        "type": "object",
+        "title": "Suggestion",
+        "description": "An answer the user could give to a pending decision."
+      },
       "TriageAction": {
         "type": "string",
         "enum": [
@@ -1825,6 +2383,80 @@
         ],
         "title": "TriageAction",
         "description": "Where the email ends up after being labelled."
+      },
+      "TriageAgentReport": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          },
+          "calls": {
+            "type": "integer",
+            "title": "Calls",
+            "default": 0
+          },
+          "classified": {
+            "type": "integer",
+            "title": "Classified",
+            "default": 0
+          },
+          "pending_decisions": {
+            "type": "integer",
+            "title": "Pending Decisions",
+            "default": 0
+          },
+          "quarantined": {
+            "type": "integer",
+            "title": "Quarantined",
+            "default": 0
+          },
+          "over_limit": {
+            "type": "integer",
+            "title": "Over Limit",
+            "default": 0
+          },
+          "unavailable": {
+            "type": "boolean",
+            "title": "Unavailable",
+            "default": false
+          },
+          "unavailable_cause": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Cause"
+          },
+          "left_in_inbox": {
+            "type": "integer",
+            "title": "Left In Inbox",
+            "default": 0
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "title": "TriageAgentReport",
+        "description": "The agent path of one run (all zeros while the agent is disabled)."
       },
       "TriageResultPage": {
         "properties": {
@@ -2039,6 +2671,13 @@
             "type": "array",
             "title": "Labels To Create"
           },
+          "guardrail_signals": {
+            "items": {
+              "$ref": "#/components/schemas/GuardrailSignal"
+            },
+            "type": "array",
+            "title": "Guardrail Signals"
+          },
           "error": {
             "anyOf": [
               {
@@ -2076,6 +2715,7 @@
           "added_labels",
           "removed_labels",
           "labels_to_create",
+          "guardrail_signals",
           "error"
         ],
         "title": "TriageResultRead"
@@ -2098,8 +2738,26 @@
             "type": "boolean",
             "title": "Dry Run Forced"
           },
+          "rules_dry_run": {
+            "type": "boolean",
+            "title": "Rules Dry Run"
+          },
           "summary": {
             "$ref": "#/components/schemas/TriageRunSummary"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/TriageAgentReport",
+            "default": {
+              "enabled": false,
+              "dry_run": true,
+              "calls": 0,
+              "classified": 0,
+              "pending_decisions": 0,
+              "quarantined": 0,
+              "over_limit": 0,
+              "unavailable": false,
+              "left_in_inbox": 0
+            }
           },
           "skipped_gmail_ids": {
             "items": {
@@ -2124,6 +2782,7 @@
           "requested_dry_run",
           "dry_run",
           "dry_run_forced",
+          "rules_dry_run",
           "summary"
         ],
         "title": "TriageRunReport"
@@ -2163,7 +2822,7 @@
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
-            "description": "Only plan the changes. Forced while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false.",
+            "description": "Only plan the changes. Forced for the keyword rules while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false, and for the agent while EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is false.",
             "default": true
           },
           "reprocess": {
@@ -2219,6 +2878,7 @@
           "dry_run",
           "no_match",
           "needs_review",
+          "quarantined",
           "failed"
         ],
         "title": "TriageStatus",

@@ -10,22 +10,13 @@ from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 
 from app.core.config import settings
 from app.core.logging import get_logger, setup_logging
-from app.integrations.claude_agent.client import ClaudeAgentClient
+from app.integrations.claude_agent.client import create_claude_agent_client
 
 log = get_logger(__name__)
 
 
 async def main(user_id: str) -> None:
-    agent = ClaudeAgentClient(
-        oauth_token=settings.claude_code_oauth_token.get_secret_value()
-        if settings.claude_code_oauth_token
-        else None,
-        api_key=settings.anthropic_api_key.get_secret_value()
-        if settings.anthropic_api_key
-        else None,
-        data_dir=settings.claude_agent_data_dir,
-        model=settings.claude_agent_model,
-    )
+    agent = create_claude_agent_client(settings)
     async with agent.connect(user_id, max_turns=1) as client:
         await client.query("Reply with exactly: pong")
         async for message in client.receive_response():

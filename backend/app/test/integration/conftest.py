@@ -24,9 +24,11 @@ from app.api.main import app, create_app
 from app.core.config import Settings, get_settings, settings
 from app.db.base import Base
 from app.db.session import create_engine_and_session_factory
+from app.integrations.claude_agent.deps import get_claude_agent
 from app.integrations.gmail.client import GmailMessageRef
 from app.integrations.gmail.deps import get_gmail_client
 from app.integrations.gmail.exceptions import GmailMessageNotFound
+from app.test.unit.fakes import FakeClaude
 from app.worker import state as worker_state  # noqa: F401  # registers its table
 
 
@@ -208,13 +210,21 @@ def gmail() -> FakeGmailClient:
 
 
 @pytest.fixture
+def claude() -> FakeClaude:
+    """Only called with email_triage_agent_enabled=True (off by default)."""
+    return FakeClaude()
+
+
+@pytest.fixture
 async def client(
     session_factory: async_sessionmaker[AsyncSession],
     gmail: FakeGmailClient,
+    claude: FakeClaude,
 ) -> AsyncIterator[AsyncClient]:
     # ASGITransport does not run the lifespan: test dependencies are injected here.
     app.dependency_overrides[get_session_factory] = lambda: session_factory
     app.dependency_overrides[get_gmail_client] = lambda: gmail
+    app.dependency_overrides[get_claude_agent] = lambda: claude
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
@@ -226,7 +236,9 @@ ClientFactory = Callable[..., Any]
 
 @pytest.fixture
 def make_client(
-    session_factory: async_sessionmaker[AsyncSession], gmail: FakeGmailClient
+    session_factory: async_sessionmaker[AsyncSession],
+    gmail: FakeGmailClient,
+    claude: FakeClaude,
 ) -> ClientFactory:
     """Client for an app built with create_app(config), e.g. another APP_ENV,
     or for the shared app with other settings (apply_keyword_actions...)."""
@@ -238,6 +250,7 @@ def make_client(
         target = application or create_app(config or settings)
         target.dependency_overrides[get_session_factory] = lambda: session_factory
         target.dependency_overrides[get_gmail_client] = lambda: gmail
+        target.dependency_overrides[get_claude_agent] = lambda: claude
         if config is not None:
             target.dependency_overrides[get_settings] = lambda: config
         try:

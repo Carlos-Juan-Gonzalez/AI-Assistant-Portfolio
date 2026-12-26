@@ -9,7 +9,8 @@ the same processors: context variables, level, logger name, `channel`, UTC
 ISO timestamp, structured traceback and redaction of secrets. Output:
 
 - stdout: everything, `console` (dev) or `json` (Docker) per LOG_FORMAT.
-- <LOG_DIR>/agents.jsonl: only `channel=agent` records, JSON, rotating.
+- <LOG_DIR>/agents.jsonl: only `channel=agent` records, JSON, rotating. The
+  worker and the triage command have their own (agents-worker, agents-cli).
 
 `channel` separates activity: `agent` (bound by agent_run), `worker`
 (loggers under app.worker) and `app` (the rest).
@@ -29,7 +30,10 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 
 from app.core.config import settings
 
-AGENT_LOG_FILE = "agents.jsonl"
+# One file per process: two processes must never rotate the same one.
+AGENT_LOG_FILE = "agents.jsonl"  # API
+WORKER_AGENT_LOG_FILE = "agents-worker.jsonl"
+CLI_AGENT_LOG_FILE = "agents-cli.jsonl"
 REDACTED = "[REDACTED]"
 
 
@@ -160,6 +164,7 @@ def setup_logging(
     level: str | None = None,
     log_format: Literal["console", "json"] | None = None,
     log_dir: Path | None = settings.log_dir,
+    agent_log_file: str = AGENT_LOG_FILE,
 ) -> None:
     """Configure structlog and the root logger. Idempotent; call once per process."""
     level = (level or settings.log_level).upper()
@@ -183,7 +188,7 @@ def setup_logging(
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
         agent_file = logging.handlers.RotatingFileHandler(
-            log_dir / AGENT_LOG_FILE,
+            log_dir / agent_log_file,
             maxBytes=settings.log_file_max_bytes,
             backupCount=settings.log_file_backup_count,
             encoding="utf-8",

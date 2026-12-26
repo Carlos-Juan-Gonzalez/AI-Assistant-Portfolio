@@ -18,7 +18,6 @@ from app.core.logging import (
     redact,
     setup_logging,
 )
-from app.integrations.claude_agent.exceptions import ClaudeAgentUnavailable
 from app.integrations.claude_agent.tracing import (
     AgentRunStatus,
     agent_run,
@@ -27,6 +26,7 @@ from app.integrations.claude_agent.tracing import (
 from app.integrations.gmail.client import GmailClient
 from app.integrations.gmail.exceptions import GmailApiError, GmailUnavailable
 from app.modules.email_processing.actions import GmailLabels, GmailWriter
+from app.modules.email_processing.exceptions import AgentClassificationError
 from app.modules.email_processing.rules.keyword_rules import KeywordRule
 from app.test.unit.fakes import FakeAgent, FakeGmail, decision, email, pipeline
 
@@ -180,8 +180,8 @@ async def test_agent_triage_is_traceable_by_run_id(
 ) -> None:
     agent = FakeAgent(decision(category="invoice", confidence=0.9, reasoning="recibo"))
     with capture_logs(processors=CONTEXT) as logs:
-        await pipeline(agent, gmail, rules).triage_many(
-            [email("m1", "Hola", "nada que ver")], user_id="u1"
+        await pipeline(agent, gmail, rules).triage(
+            email("m1", "Hola", "nada que ver"), user_id="u1"
         )
 
     run_logs = [entry for entry in logs if "run_id" in entry]
@@ -194,16 +194,15 @@ async def test_agent_triage_is_traceable_by_run_id(
     applied = events(logs, "triage.applied")[0]
     assert applied["channel"] == "agent" and applied["gmail_id"] == "m1"
     assert applied["category"] == "invoice" and applied["action"] == "keep"
-    assert applied["confidence"] == 0.9 and applied["reasoning"] == "recibo"
+    assert applied["confidence"] == 0.9
+    assert "recibo" not in repr(logs)  # texts of the agent are stored, not logged
     assert run_logs[-1]["status"] == "completed"
-    assert len({entry["batch_id"] for entry in logs}) == 1
-    assert events(logs, "triage.batch.finished")[0]["applied_count"] == 1
 
 
 async def test_agent_failure_logs_traceback_once_and_failed_status(
     gmail: FakeGmail, rules: tuple[KeywordRule, ...]
 ) -> None:
-    agent = FakeAgent(ClaudeAgentUnavailable("CLI not found"))
+    agent = FakeAgent(AgentClassificationError("m1", "no structured output"))
     with capture_logs(processors=CONTEXT) as logs:
         await pipeline(agent, gmail, rules).triage(
             email("m1", "Hola", "x"), user_id="u1"
@@ -213,7 +212,6 @@ async def test_agent_failure_logs_traceback_once_and_failed_status(
         "agent.classification.failed"
     ]
     assert events(logs, "agent.run.finished")[0]["status"] == "failed"
-    assert events(logs, "triage.flagged_for_review")[0]["reason"] == "CLI not found"
 
 
 # --- Gmail retries (tenacity) -------------------------------------------------------------

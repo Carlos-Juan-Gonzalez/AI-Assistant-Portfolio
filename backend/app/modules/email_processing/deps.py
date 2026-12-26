@@ -12,10 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import SessionFactoryDep, SettingsDep, provide_repository
 from app.core.config import Settings
+from app.integrations.claude_agent.client import ClaudeAgentClient
+from app.integrations.claude_agent.deps import ClaudeAgentDep
 from app.integrations.gmail.client import GmailClient
 from app.integrations.gmail.deps import GmailClientDep
+from app.modules.email_processing.decision_service import DecisionService
 from app.modules.email_processing.repository import (
     KeywordRuleRepository,
+    PendingDecisionRepository,
     TriageResultRepository,
 )
 from app.modules.email_processing.rules.store import KeywordProposalStore
@@ -40,10 +44,7 @@ def build_keyword_rules_service(
     return KeywordRulesService(
         rules,
         get_proposal_store(),
-        internal_labels=[
-            config.email_triage_trash_label,
-            config.email_triage_review_label,
-        ],
+        internal_labels=config.email_triage_internal_labels,
     )
 
 
@@ -62,20 +63,40 @@ def build_triage_service(
     session_factory: async_sessionmaker[AsyncSession],
     gmail: GmailClient,
     config: Settings,
+    agent_client: ClaudeAgentClient | None = None,
 ) -> TriageService:
+    """`agent_client` is required while EMAIL_TRIAGE_AGENT_ENABLED is true."""
     return TriageService(
         gmail=gmail,
         rules=KeywordRuleRepository(session_factory),
         results=TriageResultRepository(session_factory),
         lock=TriageRunLock(session_factory),
         config=config,
+        agent_client=agent_client,
     )
 
 
 def get_triage_service(
-    session_factory: SessionFactoryDep, gmail: GmailClientDep, config: SettingsDep
+    session_factory: SessionFactoryDep,
+    gmail: GmailClientDep,
+    config: SettingsDep,
+    agent_client: ClaudeAgentDep,
 ) -> TriageService:
-    return build_triage_service(session_factory, gmail, config)
+    return build_triage_service(session_factory, gmail, config, agent_client)
 
 
 TriageServiceDep = Annotated[TriageService, Depends(get_triage_service)]
+
+
+def get_decision_service(
+    session_factory: SessionFactoryDep, gmail: GmailClientDep, config: SettingsDep
+) -> DecisionService:
+    return DecisionService(
+        gmail=gmail,
+        rules=KeywordRuleRepository(session_factory),
+        decisions=PendingDecisionRepository(session_factory),
+        config=config,
+    )
+
+
+DecisionServiceDep = Annotated[DecisionService, Depends(get_decision_service)]

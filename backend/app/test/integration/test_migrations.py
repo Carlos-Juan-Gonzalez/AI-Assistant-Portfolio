@@ -27,6 +27,9 @@ from app.test.integration.conftest import TEST_DATABASE_URL, _ensure_database_ex
 from app.worker.state import WorkerRunStatus, WorkerStateRepository
 
 OLD_RULES = "7a4c2e91b3d5"  # keywords, fields and min_matches
+SIGNALS = "c5d81f0a6b27"
+WORKER_STATE = "e2b94d70c518"
+AGENT_TRIAGE = "b8f3a6d20e74"
 BACKEND_DIR = __file__.split("app")[0]
 _url = make_url(TEST_DATABASE_URL)
 MIGRATIONS_URL = _url.set(
@@ -160,7 +163,7 @@ async def test_upgrade_replaces_all_the_rules_and_keeps_the_history(
     history_sql = "SELECT * FROM triage_results ORDER BY id"
     history = await rows(engine, history_sql)
 
-    await alembic("upgrade", "head")
+    await alembic("upgrade", SIGNALS)
 
     assert await rows(engine, history_sql) == history  # untouched, rule_group_id too
     groups = await rows(engine, "SELECT id, label FROM keyword_rule_groups")
@@ -175,7 +178,7 @@ async def test_upgrade_replaces_all_the_rules_and_keeps_the_history(
     assert await rows(engine, history_sql) == [
         row | {"rule_group_id": None} for row in history
     ]
-    await alembic("upgrade", "head")
+    await alembic("upgrade", SIGNALS)
     assert len(await rows(engine, "SELECT id FROM keyword_rule_groups")) == 7
 
 
@@ -195,11 +198,65 @@ async def test_worker_state(engine: AsyncEngine) -> None:
     with pytest.raises(Exception, match="ck_worker_state_last_status_valid"):
         await execute(engine, "UPDATE worker_state SET last_status = 'x'")
 
-    await alembic("downgrade", "c5d81f0a6b27")
+    await alembic("downgrade", SIGNALS)
     tables = await rows(
         engine, "SELECT tablename FROM pg_tables WHERE tablename = 'worker_state'"
     )
     assert tables == []
+
+
+async def test_agent_triage(engine: AsyncEngine) -> None:
+    def result(status: str, source: str) -> str:
+        return (
+            "INSERT INTO triage_results (batch_id, gmail_id, source, status, dry_run, "
+            "matched_keywords, mark_as_read, added_labels, removed_labels, "
+            f"labels_to_create) VALUES ('b', 'm1', '{source}', '{status}', false, "
+            "'[]', false, '{}', '{}', '{}')"
+        )
+
+    def decision(status: str, reason: str) -> str:
+        return (
+            "INSERT INTO triage_decisions (result_id, dry_run, gmail_id, status, "
+            "reason, question, suggestions) SELECT min(id), false, 'm1', "
+            f"'{status}', '{reason}', '?', '[]' FROM triage_results"
+        )
+
+    await alembic("upgrade", WORKER_STATE)
+    await execute(engine, result("needs_review", "none"))
+    with pytest.raises(Exception, match="ck_triage_results_status_valid"):
+        await execute(engine, result("quarantined", "none"))
+
+    await alembic("upgrade", AGENT_TRIAGE)
+    await execute(engine, result("quarantined", "guardrail"))
+    await execute(engine, result("applied", "user"))
+    history = "SELECT status, source, guardrail_signals FROM triage_results ORDER BY id"
+    assert await rows(engine, history) == [
+        {"status": status, "source": source, "guardrail_signals": []}
+        for status, source in [
+            ("needs_review", "none"),
+            ("quarantined", "guardrail"),
+            ("applied", "user"),
+        ]
+    ]
+    await execute(engine, decision("pending", "uncertain"))
+    for sql, constraint in [
+        (result("x", "none"), "ck_triage_results_status_valid"),
+        (result("applied", "x"), "ck_triage_results_source_valid"),
+        (decision("superseded", "x"), "ck_triage_decisions_reason_valid"),
+        (decision("resolved", "uncertain"), "ck_triage_decisions_resolved_at_set"),
+        # One open question per email.
+        (decision("pending", "uncertain"), "uq_triage_decisions_pending_gmail_id"),
+    ]:
+        with pytest.raises(Exception, match=constraint):
+            await execute(engine, sql)
+
+    await alembic("downgrade", WORKER_STATE)
+    assert await rows(engine, "SELECT status, source FROM triage_results ORDER BY id") == [
+        {"status": "needs_review", "source": "none"},
+        {"status": "needs_review", "source": "none"},
+        {"status": "applied", "source": "agent"},
+    ]
+    await alembic("upgrade", "head")
 
 
 async def test_downgrade_to_before_the_rules(engine: AsyncEngine) -> None:

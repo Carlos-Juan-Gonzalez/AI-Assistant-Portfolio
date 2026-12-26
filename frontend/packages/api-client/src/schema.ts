@@ -197,10 +197,13 @@ export interface paths {
         put?: never;
         /**
          * Run Triage
-         * @description Keyword-only triage over Gmail messages.
+         * @description Triage over Gmail messages: keyword rules, then the agent if it is enabled.
          *
-         *     Dry run unless `dry_run=false` AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is
-         *     true; `dry_run_forced` tells when a real run was refused by the setting.
+         *     With `dry_run=false`, the rules are applied only if
+         *     EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is true, and what the agent path decides
+         *     only if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true; `dry_run_forced` tells
+         *     when a real run was refused by the settings. `agent` reports the agent
+         *     path, also when Claude was not available: the rules are applied anyway.
          */
         post: operations["run_triage_api_v1_triage_run_post"];
         delete?: never;
@@ -237,6 +240,67 @@ export interface paths {
         get: operations["get_triage_result_api_v1_triage_results__result_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Decisions
+         * @description Questions the agent left for you, newest first.
+         */
+        get: operations["list_decisions_api_v1_triage_decisions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/decisions/{decision_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Decision */
+        get: operations["get_decision_api_v1_triage_decisions__decision_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/triage/decisions/{decision_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve Decision
+         * @description Answer a pending decision, once (409 if it is already closed).
+         *
+         *     Applied in Gmail only if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true;
+         *     `resolution_dry_run` tells. 404 if the email no longer exists, 409 if you
+         *     moved it: in both cases the decision stays pending.
+         */
+        post: operations["resolve_decision_api_v1_triage_decisions__decision_id__resolve_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -281,11 +345,98 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** DecisionPage */
+        DecisionPage: {
+            /** Items */
+            items: components["schemas"]["DecisionRead"][];
+            /** Total */
+            total: number;
+            /** Offset */
+            offset: number;
+            /** Limit */
+            limit: number;
+        };
+        /** DecisionRead */
+        DecisionRead: {
+            /** Id */
+            id: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            status: components["schemas"]["DecisionStatus"];
+            reason: components["schemas"]["PendingReason"];
+            /** Question */
+            question: string;
+            /** Suggestions */
+            suggestions: components["schemas"]["Suggestion"][];
+            /** Confidence */
+            confidence: number | null;
+            /** Reasoning */
+            reasoning: string | null;
+            /** Category */
+            category: string | null;
+            action: components["schemas"]["TriageAction"] | null;
+            /** Gmail Id */
+            gmail_id: string;
+            /** Thread Id */
+            thread_id: string | null;
+            /** Sender */
+            sender: string | null;
+            /** Subject */
+            subject: string | null;
+            /** Email Date */
+            email_date: string | null;
+            /** Result Id */
+            result_id: number;
+            /** Run Id */
+            run_id: string | null;
+            /** Dry Run */
+            dry_run: boolean;
+            /** Resolved At */
+            resolved_at: string | null;
+            /** Resolution Category */
+            resolution_category: string | null;
+            resolution_action: components["schemas"]["TriageAction"] | null;
+            /** Resolution Mark As Read */
+            resolution_mark_as_read: boolean | null;
+            /** Resolution Dry Run */
+            resolution_dry_run: boolean | null;
+            /** Resolution Result Id */
+            resolution_result_id: number | null;
+        };
+        /**
+         * DecisionResolution
+         * @description The user's answer.
+         */
+        DecisionResolution: {
+            /**
+             * Category
+             * @description A category of triage or one of your Gmail labels. Required for keep and archive; an unknown one is an error, never a new label.
+             */
+            category?: string | null;
+            /**
+             * @description keep and archive: the label and out of INBOX. trash: the pending-trash label, never Gmail's trash.
+             * @default keep
+             */
+            action: components["schemas"]["TriageAction"];
+            /**
+             * Mark As Read
+             * @default false
+             */
+            mark_as_read: boolean;
+        };
         /**
          * DecisionSource
          * @enum {string}
          */
-        DecisionSource: "keyword" | "agent" | "none";
+        DecisionSource: "keyword" | "agent" | "guardrail" | "user" | "none";
+        /**
+         * DecisionStatus
+         * @enum {string}
+         */
+        DecisionStatus: "pending" | "resolved" | "superseded";
         /** EmailBase */
         EmailBase: {
             /** Gmail Id */
@@ -418,6 +569,27 @@ export interface components {
          * @enum {string}
          */
         GmailCategory: "CATEGORY_PERSONAL" | "CATEGORY_SOCIAL" | "CATEGORY_PROMOTIONS" | "CATEGORY_UPDATES" | "CATEGORY_FORUMS";
+        /**
+         * GuardrailField
+         * @enum {string}
+         */
+        GuardrailField: "sender" | "recipients" | "subject" | "text" | "html";
+        /**
+         * GuardrailSignal
+         * @description Stored in triage_results.guardrail_signals.
+         */
+        GuardrailSignal: {
+            code: components["schemas"]["GuardrailSignalCode"];
+            field: components["schemas"]["GuardrailField"];
+            /** Count */
+            count: number;
+        };
+        /**
+         * GuardrailSignalCode
+         * @description What a guardrail found. Never carries the text of the email.
+         * @enum {string}
+         */
+        GuardrailSignalCode: "instructions" | "role_marker" | "tool_mention" | "output_dictation" | "invisible_characters" | "hidden_css" | "hidden_font_size" | "hidden_color" | "encoded_block";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -497,6 +669,12 @@ export interface components {
             type?: components["schemas"]["SignalType"] | null;
             strength?: components["schemas"]["SignalStrength"] | null;
         };
+        /**
+         * PendingReason
+         * @description Why the user has to decide (triage_decisions.reason).
+         * @enum {string}
+         */
+        PendingReason: "uncertain" | "low_confidence" | "unknown_category" | "manipulation_suspected" | "approval_required";
         /** Signal */
         Signal: {
             type: components["schemas"]["SignalType"];
@@ -536,11 +714,76 @@ export interface components {
             signals: components["schemas"]["Signal"][];
         };
         /**
+         * Suggestion
+         * @description An answer the user could give to a pending decision.
+         */
+        Suggestion: {
+            /** Category */
+            category?: string | null;
+            /** @default keep */
+            action: components["schemas"]["TriageAction"];
+        };
+        /**
          * TriageAction
          * @description Where the email ends up after being labelled.
          * @enum {string}
          */
         TriageAction: "keep" | "archive" | "spam" | "trash";
+        /**
+         * TriageAgentReport
+         * @description The agent path of one run (all zeros while the agent is disabled).
+         */
+        TriageAgentReport: {
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Calls
+             * @default 0
+             */
+            calls: number;
+            /**
+             * Classified
+             * @default 0
+             */
+            classified: number;
+            /**
+             * Pending Decisions
+             * @default 0
+             */
+            pending_decisions: number;
+            /**
+             * Quarantined
+             * @default 0
+             */
+            quarantined: number;
+            /**
+             * Over Limit
+             * @default 0
+             */
+            over_limit: number;
+            /**
+             * Unavailable
+             * @default false
+             */
+            unavailable: boolean;
+            /** Unavailable Cause */
+            unavailable_cause?: string | null;
+            /**
+             * Left In Inbox
+             * @default 0
+             */
+            left_in_inbox: number;
+            /** Message */
+            message?: string | null;
+        };
         /** TriageResultPage */
         TriageResultPage: {
             /** Items */
@@ -600,6 +843,8 @@ export interface components {
             removed_labels: string[];
             /** Labels To Create */
             labels_to_create: string[];
+            /** Guardrail Signals */
+            guardrail_signals: components["schemas"]["GuardrailSignal"][];
             /** Error */
             error: string | null;
         };
@@ -613,7 +858,23 @@ export interface components {
             dry_run: boolean;
             /** Dry Run Forced */
             dry_run_forced: boolean;
+            /** Rules Dry Run */
+            rules_dry_run: boolean;
             summary: components["schemas"]["TriageRunSummary"];
+            /**
+             * @default {
+             *       "enabled": false,
+             *       "dry_run": true,
+             *       "calls": 0,
+             *       "classified": 0,
+             *       "pending_decisions": 0,
+             *       "quarantined": 0,
+             *       "over_limit": 0,
+             *       "unavailable": false,
+             *       "left_in_inbox": 0
+             *     }
+             */
+            agent: components["schemas"]["TriageAgentReport"];
             /**
              * Skipped Gmail Ids
              * @default []
@@ -647,7 +908,7 @@ export interface components {
             labels: string[];
             /**
              * Dry Run
-             * @description Only plan the changes. Forced while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false.
+             * @description Only plan the changes. Forced for the keyword rules while EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false, and for the agent while EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is false.
              * @default true
              */
             dry_run: boolean;
@@ -696,7 +957,7 @@ export interface components {
          * @description What happened to one email in one run (triage_results.status).
          * @enum {string}
          */
-        TriageStatus: "applied" | "dry_run" | "no_match" | "needs_review" | "failed";
+        TriageStatus: "applied" | "dry_run" | "no_match" | "needs_review" | "quarantined" | "failed";
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -1322,6 +1583,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TriageResultRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_decisions_api_v1_triage_decisions_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["DecisionStatus"] | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecisionPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_decision_api_v1_triage_decisions__decision_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                decision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecisionRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_decision_api_v1_triage_decisions__decision_id__resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                decision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecisionRead"];
                 };
             };
             /** @description Validation Error */
