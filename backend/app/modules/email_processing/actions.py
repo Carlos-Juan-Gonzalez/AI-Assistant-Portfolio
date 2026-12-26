@@ -76,6 +76,10 @@ def add_label(name: str) -> LabelChange:
     return LabelChange(add=frozenset({name}))
 
 
+def remove_label(name: str) -> LabelChange:
+    return LabelChange(remove=frozenset({name}))
+
+
 def pending_trash(trash_label: str) -> LabelChange:
     return LabelChange(add=frozenset({trash_label}), remove=frozenset({INBOX}))
 
@@ -129,7 +133,8 @@ class GmailLabels:
 
 
 class CategoryResolver:
-    """Categories an email can get: keyword rule labels + the user's Gmail labels."""
+    """Categories an email can get: the given ones (rule labels, extra
+    categories) and, with `user_labels`, the user's own Gmail labels too."""
 
     def __init__(
         self,
@@ -137,15 +142,18 @@ class CategoryResolver:
         *,
         rule_labels: Callable[[], Iterable[str]],
         internal_labels: Iterable[str],
+        user_labels: bool = True,
     ) -> None:
         self._labels = labels
+        self._user_labels = user_labels
         self._rule_labels = rule_labels
         self._internal = {name.casefold() for name in internal_labels}
 
     async def available(self) -> list[str]:
         """Rule labels first (their spelling wins), internal labels excluded."""
         seen: dict[str, str] = {}
-        for name in [*self._rule_labels(), *await self._labels.user_label_names()]:
+        own = await self._labels.user_label_names() if self._user_labels else []
+        for name in [*self._rule_labels(), *own]:
             if name.casefold() not in self._internal:
                 seen.setdefault(name.casefold(), name)
         return sorted(seen.values(), key=str.casefold)

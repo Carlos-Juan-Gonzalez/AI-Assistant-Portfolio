@@ -110,3 +110,48 @@ class TriageResultNotFound(NotFoundError):
     def __init__(self, result_id: int) -> None:
         super().__init__(f"Triage result {result_id} not found")
         self.result_id = result_id
+
+
+# --- Pending decisions ------------------------------------------------------------------
+
+
+class DecisionNotFound(NotFoundError):
+    def __init__(self, decision_id: int) -> None:
+        super().__init__(f"Pending decision {decision_id} not found")
+        self.decision_id = decision_id
+
+
+class DecisionAlreadyClosed(ConflictError):
+    """Resolved, or superseded by a later result of the same email."""
+
+    def __init__(self, decision_id: int, status: str) -> None:
+        super().__init__(f"Decision {decision_id} is already {status}")
+        self.decision_id = decision_id
+
+
+class DecisionEmailMoved(ConflictError):
+    """The email is not where triage left it: the user's changes are respected."""
+
+    def __init__(self, decision_id: int, expected: str) -> None:
+        super().__init__(
+            f"The email of decision {decision_id} was moved in Gmail: "
+            f"it no longer has the label {expected!r}"
+        )
+        self.decision_id = decision_id
+
+
+class UnknownCategory(DomainError):
+    def __init__(self, category: str) -> None:
+        super().__init__(
+            f"Unknown category {category!r}: use the label of a rule group, one of "
+            "the agent's extra categories or an existing Gmail label"
+        )
+        self.category = category
+
+
+class DecisionNotApplied(ExternalServiceError):
+    """Gmail rejected the change: the decision is still pending."""
+
+    def __init__(self, decision_id: int, reason: str) -> None:
+        super().__init__(f"Decision {decision_id} could not be applied: {reason}")
+        self.decision_id = decision_id

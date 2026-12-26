@@ -129,7 +129,9 @@ class TriageAction(StrEnum):
 class DecisionSource(StrEnum):
     KEYWORD = "keyword"
     AGENT = "agent"
-    NONE = "none"  # no rule matched and no agent: nothing was decided
+    GUARDRAIL = "guardrail"  # quarantined before reaching the agent
+    USER = "user"  # the user's answer to a pending decision
+    NONE = "none"  # no rule matched and the agent did not run
 
 
 class TriageStatus(StrEnum):
@@ -140,12 +142,86 @@ class TriageStatus(StrEnum):
     # Only in old rows: unmatched emails are now `needs_review`, source `none`.
     NO_MATCH = "no_match"
     NEEDS_REVIEW = "needs_review"  # only the review label, and archived
+    QUARANTINED = "quarantined"  # only the quarantine label, and archived
     FAILED = "failed"  # reading, classifying or applying failed
+
+
+class GuardrailSignalCode(StrEnum):
+    """What a guardrail found. Never carries the text of the email."""
+
+    INSTRUCTIONS = "instructions"  # orders aimed at an AI
+    ROLE_MARKER = "role_marker"  # "system:", <|...|>, [INST]...
+    TOOL_MENTION = "tool_mention"  # the agent or its tools
+    OUTPUT_DICTATION = "output_dictation"  # a given category, action, confidence
+    # Hidden text: only context for the others, never a reason on its own.
+    INVISIBLE_CHARACTERS = "invisible_characters"
+    HIDDEN_CSS = "hidden_css"  # display:none and the like
+    HIDDEN_FONT_SIZE = "hidden_font_size"
+    HIDDEN_COLOR = "hidden_color"  # same colour as the background
+
+    ENCODED_BLOCK = "encoded_block"
+
+
+class GuardrailField(StrEnum):
+    SENDER = "sender"  # the whole From header, display name included
+    RECIPIENTS = "recipients"
+    SUBJECT = "subject"
+    TEXT = "text"  # plain text parts
+    HTML = "html"
+
+
+class GuardrailSignal(BaseModel):
+    """Stored in triage_results.guardrail_signals."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: GuardrailSignalCode
+    field: GuardrailField
+    count: int
+
+
+class AgentVerdict(StrEnum):
+    DECIDE = "decide"
+    ASK_USER = "ask_user"
+
+
+class AskReason(StrEnum):
+    UNCERTAIN = "uncertain"
+    MANIPULATION_SUSPECTED = "manipulation_suspected"
+
+
+QUESTION_MAX_LENGTH = 500
+REASONING_MAX_LENGTH = 1000
+MAX_SUGGESTIONS = 3
+
+
+def _model_text(text: str, limit: int) -> str:
+    """Text written by the model, as PostgreSQL can store it."""
+    return text.replace("\x00", "").strip()[:limit]
+
+
+class Suggestion(BaseModel):
+    """An answer the user could give to a pending decision."""
+
+    model_config = ConfigDict(frozen=True)
+
+    category: str | None = None
+    action: TriageAction = TriageAction.KEEP
+
+    @field_validator("category")
+    @classmethod
+    def _category(cls, category: str | None) -> str | None:
+        return _model_text(category or "", LABEL_MAX_LENGTH) or None
 
 
 class AgentClassification(BaseModel):
     """Structured output of the classification agent (see AGENT_OUTPUT_SCHEMA)."""
 
+    outcome: AgentVerdict = AgentVerdict.DECIDE
+    # Suspected manipulation goes to the user whatever the other fields say.
+    ask_reason: AskReason | None = None
+    question: str = ""
+    suggestions: list[Suggestion] = []
     category: str | None = None
     action: TriageAction = TriageAction.KEEP
     mark_as_read: bool = False
@@ -155,11 +231,44 @@ class AgentClassification(BaseModel):
     @field_validator("category")
     @classmethod
     def _blank_is_none(cls, category: str | None) -> str | None:
-        return category.strip() or None if category is not None else None
+        return _model_text(category or "", LABEL_MAX_LENGTH) or None
+
+    @field_validator("question")
+    @classmethod
+    def _question(cls, question: str) -> str:
+        return _model_text(question, QUESTION_MAX_LENGTH)
+
+    @field_validator("reasoning")
+    @classmethod
+    def _reasoning(cls, reasoning: str) -> str:
+        return _model_text(reasoning, REASONING_MAX_LENGTH)
+
+    @field_validator("suggestions")
+    @classmethod
+    def _few(cls, suggestions: list[Suggestion]) -> list[Suggestion]:
+        return suggestions[:MAX_SUGGESTIONS]
 
 
 class TriageDecision(AgentClassification):
     source: DecisionSource
+
+
+class PendingReason(StrEnum):
+    """Why the user has to decide (triage_decisions.reason)."""
+
+    UNCERTAIN = "uncertain"  # the agent says it does not know
+    LOW_CONFIDENCE = "low_confidence"
+    UNKNOWN_CATEGORY = "unknown_category"
+    MANIPULATION_SUSPECTED = "manipulation_suspected"
+    APPROVAL_REQUIRED = "approval_required"  # the action always needs the user
+
+
+class PendingQuestion(BaseModel):
+    """What the user is asked about an email the agent did not settle."""
+
+    reason: PendingReason
+    question: str
+    suggestions: list[Suggestion] = []
 
 
 class TriageOutcome(BaseModel):
@@ -170,8 +279,11 @@ class TriageOutcome(BaseModel):
 
     gmail_id: str
     status: TriageStatus
+    source: DecisionSource = DecisionSource.NONE
     dry_run: bool
     decision: TriageDecision | None = None
+    pending: PendingQuestion | None = None  # left for the user to answer
+    guardrail_signals: list[GuardrailSignal] = []
     category: str | None = None  # canonical spelling of the applied category
     classification: ClassificationResult | None = None  # the keyword rule that won
     added_labels: list[str] = []
@@ -310,8 +422,9 @@ class TriageRunRequest(BaseModel):
     labels: list[str] = ["INBOX"]
     dry_run: bool = Field(
         default=True,
-        description="Only plan the changes. Forced while "
-        "EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false.",
+        description="Only plan the changes. Forced for the keyword rules while "
+        "EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is false, and for the agent while "
+        "EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is false.",
     )
     reprocess: bool = Field(
         default=False, description="Also process emails already applied in Gmail."
@@ -320,11 +433,31 @@ class TriageRunRequest(BaseModel):
 
 class TriageRunSummary(BaseModel):
     examined: int = 0  # message references read from Gmail
-    processed: int = 0  # matched + no_match + failed (what `limit` counts)
+    # What `limit` counts, except the emails left for lack of the agent:
+    # matched + no_match + failed + the agent's and the quarantined ones.
+    processed: int = 0
     skipped: int = 0  # already applied, or gone from the label; not stored
-    matched: int = 0
-    no_match: int = 0  # sent to review: no rule matched
+    matched: int = 0  # by a keyword rule
+    no_match: int = 0  # sent to review: no rule matched and the agent did not run
     failed: int = 0
+
+
+class TriageAgentReport(BaseModel):
+    """The agent path of one run (all zeros while the agent is disabled)."""
+
+    enabled: bool = False
+    dry_run: bool = True
+    calls: int = 0
+    classified: int = 0  # decided by the agent
+    pending_decisions: int = 0  # questions left for the user
+    quarantined: int = 0  # by the guardrail, without calling the agent
+    over_limit: int = 0  # sent to review: no agent calls left in this run
+    # Claude was not available: the agent was not called again in this run.
+    unavailable: bool = False
+    unavailable_cause: str | None = None
+    # Emails left in INBOX for that reason, without result nor failed attempt.
+    left_in_inbox: int = 0
+    message: str | None = None
 
 
 class TriageResultRead(BaseModel):
@@ -353,15 +486,18 @@ class TriageResultRead(BaseModel):
     added_labels: list[str]
     removed_labels: list[str]
     labels_to_create: list[str]
+    guardrail_signals: list[GuardrailSignal]
     error: str | None
 
 
 class TriageRunReport(BaseModel):
     batch_id: str
     requested_dry_run: bool
-    dry_run: bool  # what actually happened
-    dry_run_forced: bool  # requested a real run, but the setting forbids it
+    dry_run: bool  # nothing was written in Gmail
+    dry_run_forced: bool  # requested a real run, but the settings forbid it
+    rules_dry_run: bool  # keyword rules and unmatched emails; see agent.dry_run
     summary: TriageRunSummary
+    agent: TriageAgentReport = TriageAgentReport()
     skipped_gmail_ids: list[str] = []
     results: list[TriageResultRead] = []
 
@@ -379,6 +515,85 @@ class TriageResultFilters(BaseModel):
 
 class TriageResultPage(BaseModel):
     items: list[TriageResultRead]
+    total: int
+    offset: int
+    limit: int
+
+
+# --- Pending decisions (API) -------------------------------------------------------------
+
+
+class DecisionStatus(StrEnum):
+    PENDING = "pending"
+    RESOLVED = "resolved"  # final, also when it was resolved in a dry run
+    SUPERSEDED = "superseded"  # the email was triaged again: this one is out of date
+
+
+class DecisionResolution(BaseModel):
+    """The user's answer."""
+
+    category: str | None = Field(
+        default=None,
+        max_length=LABEL_MAX_LENGTH,
+        description="A category of triage or one of your Gmail labels. Required "
+        "for keep and archive; an unknown one is an error, never a new label.",
+    )
+    action: TriageAction = Field(
+        default=TriageAction.KEEP,
+        description="keep and archive: the label and out of INBOX. trash: the "
+        "pending-trash label, never Gmail's trash.",
+    )
+    mark_as_read: bool = False
+
+    @field_validator("category")
+    @classmethod
+    def _strip_category(cls, category: str | None) -> str | None:
+        return (category or "").strip() or None
+
+    @model_validator(mode="after")
+    def _has_a_label(self) -> Self:
+        if self.category is None and self.action in (
+            TriageAction.KEEP,
+            TriageAction.ARCHIVE,
+        ):
+            raise ValueError("keep and archive need a category")
+        return self
+
+
+class DecisionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    created_at: datetime
+    status: DecisionStatus
+    reason: PendingReason
+    question: str
+    suggestions: list[Suggestion]
+    confidence: float | None
+    reasoning: str | None
+    # What the agent proposed, if anything.
+    category: str | None
+    action: TriageAction | None
+
+    gmail_id: str
+    thread_id: str | None
+    sender: str | None
+    subject: str | None
+    email_date: datetime | None
+    result_id: int  # triage_results: where the question comes from
+    run_id: str | None
+    dry_run: bool  # the question comes from a dry run: Gmail was not touched
+
+    resolved_at: datetime | None
+    resolution_category: str | None
+    resolution_action: TriageAction | None
+    resolution_mark_as_read: bool | None
+    resolution_dry_run: bool | None  # true: the answer was not applied in Gmail
+    resolution_result_id: int | None
+
+
+class DecisionPage(BaseModel):
+    items: list[DecisionRead]
     total: int
     offset: int
     limit: int

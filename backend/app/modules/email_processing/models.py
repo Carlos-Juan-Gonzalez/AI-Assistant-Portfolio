@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
     true,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -24,6 +25,8 @@ from app.modules.email_processing.schemas import (
     LABEL_MAX_LENGTH,
     SIGNAL_MAX_LENGTH,
     DecisionSource,
+    DecisionStatus,
+    PendingReason,
     Signal,
     SignalStrength,
     SignalType,
@@ -160,4 +163,73 @@ class TriageResult(IdTimestampMixin, Base):
     labels_to_create: Mapped[list[str]] = mapped_column(
         ARRAY(String(LABEL_MAX_LENGTH)), default=list
     )
+    # GuardrailSignal list (what was found and where, never the text).
+    guardrail_signals: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
     error: Mapped[str | None] = mapped_column(Text)
+
+
+UQ_PENDING_EMAIL = "uq_triage_decisions_pending_gmail_id"
+
+
+class PendingDecision(IdTimestampMixin, Base):
+    """A question the agent left for the user, and its answer.
+
+    Basic data of the email only, as in triage_results: never its content.
+    """
+
+    __tablename__ = "triage_decisions"
+    __table_args__ = (
+        CheckConstraint(_in("status", DecisionStatus), name="status_valid"),
+        CheckConstraint(_in("reason", PendingReason), name="reason_valid"),
+        CheckConstraint(
+            "action IS NULL OR " + _in("action", TriageAction), name="action_valid"
+        ),
+        CheckConstraint(
+            "resolution_action IS NULL OR " + _in("resolution_action", TriageAction),
+            name="resolution_action_valid",
+        ),
+        CheckConstraint(
+            "(status = 'resolved') = (resolved_at IS NOT NULL)", name="resolved_at_set"
+        ),
+        # At most one open question per email.
+        Index(
+            UQ_PENDING_EMAIL,
+            "gmail_id",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index("ix_triage_decisions_status_created_at", "status", "created_at"),
+    )
+
+    result_id: Mapped[int] = mapped_column(
+        ForeignKey("triage_results.id", ondelete="CASCADE"), index=True
+    )
+    run_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    dry_run: Mapped[bool]  # of the result the question comes from
+
+    gmail_id: Mapped[str] = mapped_column(String(64))
+    thread_id: Mapped[str | None] = mapped_column(String(64))
+    sender: Mapped[str | None] = mapped_column(Text)
+    subject: Mapped[str | None] = mapped_column(Text)
+    email_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    status: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(32))
+    question: Mapped[str] = mapped_column(Text)
+    # Suggestion list: category and action.
+    suggestions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    confidence: Mapped[float | None] = mapped_column(Float)
+    reasoning: Mapped[str | None] = mapped_column(Text)
+    category: Mapped[str | None] = mapped_column(String(LABEL_MAX_LENGTH))
+    action: Mapped[str | None] = mapped_column(String(16))
+
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_category: Mapped[str | None] = mapped_column(String(LABEL_MAX_LENGTH))
+    resolution_action: Mapped[str | None] = mapped_column(String(16))
+    resolution_mark_as_read: Mapped[bool | None]
+    resolution_dry_run: Mapped[bool | None]
+    resolution_result_id: Mapped[int | None] = mapped_column(
+        ForeignKey("triage_results.id", ondelete="SET NULL")
+    )

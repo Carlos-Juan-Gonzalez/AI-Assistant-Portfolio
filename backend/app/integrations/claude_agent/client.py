@@ -23,7 +23,6 @@ from typing import Any
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
-    ClaudeSDKError,
     SDKSessionInfo,
     SessionMessage,
     delete_session,
@@ -32,12 +31,14 @@ from claude_agent_sdk import (
     list_sessions,
 )
 
+from app.core.config import Settings
 from app.core.logging import get_logger
 from app.integrations.claude_agent.exceptions import (
     AgentSessionNotFound,
     ClaudeAgentNotConfigured,
     ClaudeAgentUnavailable,
     InvalidUserId,
+    UnavailableCause,
 )
 
 log = get_logger(__name__)
@@ -104,9 +105,7 @@ class ClaudeAgentClient:
         """Base options for a user. ``overrides`` are any ClaudeAgentOptions fields
         (system_prompt, allowed_tools, mcp_servers, ...) set by the future agents."""
         if self._auth_env is None:
-            raise ClaudeAgentNotConfigured(
-                "Set CLAUDE_CODE_OAUTH_TOKEN (subscription) or ANTHROPIC_API_KEY (API)"
-            )
+            raise ClaudeAgentNotConfigured
 
         workspace = self.workspace_for(user_id)
         if session_id is not None:
@@ -137,8 +136,13 @@ class ClaudeAgentClient:
         client = ClaudeSDKClient(options=options)
         try:
             await client.connect()
-        except ClaudeSDKError as exc:
-            raise ClaudeAgentUnavailable(f"Could not start Claude Code: {exc}") from exc
+        except Exception as exc:
+            # Nothing was asked yet: whatever fails here is not the request's
+            # fault. (The SDK raises plain exceptions for some start failures.)
+            log.warning("claude.session.failed", error_type=type(exc).__name__)
+            raise ClaudeAgentUnavailable(
+                UnavailableCause.PROCESS, "Claude Code could not start"
+            ) from exc
         log.debug(
             "claude.session.connected",
             user_id=user_id,
@@ -189,3 +193,14 @@ class ClaudeAgentClient:
         if info is None:
             raise AgentSessionNotFound(session_id)
         return info
+
+
+def create_claude_agent_client(config: Settings) -> ClaudeAgentClient:
+    """Starts no subprocess: each session opens its own (connect)."""
+    token, api_key = config.claude_code_oauth_token, config.anthropic_api_key
+    return ClaudeAgentClient(
+        oauth_token=token.get_secret_value() if token else None,
+        api_key=api_key.get_secret_value() if api_key else None,
+        data_dir=config.claude_agent_data_dir,
+        model=config.claude_agent_model,
+    )

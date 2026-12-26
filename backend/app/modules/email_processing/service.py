@@ -46,7 +46,16 @@ class EmailLike(Protocol):
     def sender(self) -> str | None: ...  # raw From header
 
     @property
+    def to(self) -> str | None: ...
+
+    @property
+    def cc(self) -> str | None: ...
+
+    @property
     def subject(self) -> str | None: ...
+
+    @property
+    def date(self) -> datetime | None: ...
 
     @property
     def parts(self) -> Sequence[EmailPartLike]: ...

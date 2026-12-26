@@ -3,7 +3,10 @@ from typing import Any, cast
 import pytest
 from claude_agent_sdk import ResultMessage
 
-from app.integrations.claude_agent.exceptions import ClaudeAgentUnavailable
+from app.integrations.claude_agent.exceptions import (
+    ClaudeAgentUnavailable,
+    UnavailableCause,
+)
 from app.integrations.gmail.client import GmailClient
 from app.integrations.gmail.exceptions import GmailApiError
 from app.modules.email_processing.actions import GmailActions, LabelChange
@@ -27,6 +30,7 @@ from app.test.unit.fakes import (
     email,
     gmail_message,
     pipeline,
+    result_message,
     triage_executor,
 )
 
@@ -86,7 +90,10 @@ async def test_executor_applies_everything_in_one_call(
 
 async def test_executor_spam_without_category(gmail: FakeGmail, rules: Rules) -> None:
     executor = triage_executor(gmail, rules)
-    await executor.execute("m1", decision(category=None, action=TriageAction.SPAM))
+    spam = decision(
+        category=None, action=TriageAction.SPAM, source=DecisionSource.KEYWORD
+    )
+    await executor.execute("m1", spam)
     assert gmail.last_change() == ({"SPAM"}, {"INBOX"})
 
 
@@ -130,18 +137,6 @@ async def test_nothing_is_archived_if_its_label_is_not_available(
 
 
 # --- Agent output -------------------------------------------------------------------
-
-
-def result_message(**kwargs: Any) -> ResultMessage:
-    defaults: dict[str, Any] = {
-        "subtype": "success",
-        "duration_ms": 1,
-        "duration_api_ms": 1,
-        "is_error": False,
-        "num_turns": 3,
-        "session_id": "s1",
-    }
-    return ResultMessage(**(defaults | kwargs))
 
 
 def test_parse_structured_output() -> None:
@@ -243,22 +238,37 @@ async def test_keyword_match_skips_the_agent(
 async def test_unmatched_email_goes_to_the_agent(
     gmail: FakeGmail, actions: GmailActions, rules: Rules
 ) -> None:
-    agent = FakeAgent(decision(category=None, action=TriageAction.TRASH))
+    agent = FakeAgent(decision(category="personal", action=TriageAction.ARCHIVE))
     outcome = await pipeline(agent, gmail, rules).triage(
         email("m1", "Última oportunidad", "50% solo hoy"), user_id="u1"
     )
     assert agent.calls == ["m1"]
-    assert not outcome.needs_review
-    assert gmail.last_change() == ({TRASH}, {"INBOX"})
+    assert outcome.status == TriageStatus.APPLIED
+    assert outcome.source == DecisionSource.AGENT
+    assert gmail.last_change() == ({"Personal"}, {"INBOX"})
 
 
-async def test_agent_failure_flags_for_review_and_batch_continues(
-    gmail: FakeGmail, actions: GmailActions, rules: Rules
+async def test_a_failure_of_one_email_leaves_it_in_inbox(
+    gmail: FakeGmail, rules: Rules
 ) -> None:
-    agent = FakeAgent(ClaudeAgentUnavailable("CLI not found"))
-    outcomes = await pipeline(agent, gmail, rules).triage_many(
-        [email("m1", "Hola", "¿qué tal?"), email("m2", "Factura", "")], user_id="u1"
+    agent = FakeAgent(AgentClassificationError("m1", "invalid output"))
+    outcome = await pipeline(agent, gmail, rules).triage(
+        email("m1", "Hola", "¿qué tal?"), user_id="u1"
     )
-    assert outcomes[0].needs_review and outcomes[0].error == "CLI not found"
-    assert not outcomes[1].needs_review
-    assert {gmail_id for gmail_id, _, _ in gmail.modified} == {"m1", "m2"}
+    assert outcome.status == TriageStatus.FAILED and outcome.run_id
+    assert outcome.source == DecisionSource.AGENT and outcome.pending is None
+    assert gmail.modified == []
+
+
+async def test_claude_unavailable_is_raised_and_the_agent_is_not_called_again(
+    gmail: FakeGmail, rules: Rules
+) -> None:
+    agent = FakeAgent(ClaudeAgentUnavailable(UnavailableCause.RATE_LIMIT))
+    triage = pipeline(agent, gmail, rules)
+    for gmail_id in ("m1", "m2"):
+        with pytest.raises(ClaudeAgentUnavailable):
+            await triage.triage(email(gmail_id, "Hola", ""), user_id="u1")
+    assert agent.calls == ["m1"] and gmail.modified == []
+    # The rules go on as usual.
+    outcome = await triage.triage(email("m3", "Factura", ""), user_id="u1")
+    assert outcome.status == TriageStatus.APPLIED

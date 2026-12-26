@@ -4,10 +4,22 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, status
 
-from app.modules.email_processing.deps import KeywordRulesServiceDep, TriageServiceDep
-from app.modules.email_processing.models import KeywordRuleGroup, TriageResult
+from app.modules.email_processing.deps import (
+    DecisionServiceDep,
+    KeywordRulesServiceDep,
+    TriageServiceDep,
+)
+from app.modules.email_processing.models import (
+    KeywordRuleGroup,
+    PendingDecision,
+    TriageResult,
+)
 from app.modules.email_processing.schemas import (
+    DecisionPage,
+    DecisionRead,
+    DecisionResolution,
     DecisionSource,
+    DecisionStatus,
     KeywordGroupCreate,
     KeywordGroupRead,
     KeywordGroupUpdate,
@@ -87,10 +99,13 @@ triage_router = APIRouter(prefix="/triage", tags=["triage"])
 async def run_triage(
     data: TriageRunRequest, service: TriageServiceDep
 ) -> TriageRunReport:
-    """Keyword-only triage over Gmail messages.
+    """Triage over Gmail messages: keyword rules, then the agent if it is enabled.
 
-    Dry run unless `dry_run=false` AND EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is
-    true; `dry_run_forced` tells when a real run was refused by the setting.
+    With `dry_run=false`, the rules are applied only if
+    EMAIL_TRIAGE_APPLY_KEYWORD_ACTIONS is true, and what the agent path decides
+    only if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true; `dry_run_forced` tells
+    when a real run was refused by the settings. `agent` reports the agent
+    path, also when Claude was not available: the rules are applied anyway.
     """
     return await service.run(
         limit=data.limit,
@@ -131,3 +146,37 @@ async def list_triage_results(
 @triage_router.get("/results/{result_id}", response_model=TriageResultRead)
 async def get_triage_result(result_id: int, service: TriageServiceDep) -> TriageResult:
     return await service.get_result(result_id)
+
+
+# --- Pending decisions ------------------------------------------------------------------
+
+
+@triage_router.get("/decisions", response_model=DecisionPage)
+async def list_decisions(
+    service: DecisionServiceDep,
+    status_: Annotated[DecisionStatus | None, Query(alias="status")] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> DecisionPage:
+    """Questions the agent left for you, newest first."""
+    return await service.search(status_, offset=offset, limit=limit)
+
+
+@triage_router.get("/decisions/{decision_id}", response_model=DecisionRead)
+async def get_decision(
+    decision_id: int, service: DecisionServiceDep
+) -> PendingDecision:
+    return await service.get(decision_id)
+
+
+@triage_router.post("/decisions/{decision_id}/resolve", response_model=DecisionRead)
+async def resolve_decision(
+    decision_id: int, data: DecisionResolution, service: DecisionServiceDep
+) -> PendingDecision:
+    """Answer a pending decision, once (409 if it is already closed).
+
+    Applied in Gmail only if EMAIL_TRIAGE_APPLY_AGENT_ACTIONS is true;
+    `resolution_dry_run` tells. 404 if the email no longer exists, 409 if you
+    moved it: in both cases the decision stays pending.
+    """
+    return await service.resolve(decision_id, data)

@@ -12,7 +12,7 @@ from app.api.v1.router import api_router
 from app.core.config import Settings, settings
 from app.core.logging import get_logger, setup_logging
 from app.db.session import create_engine_and_session_factory
-from app.integrations.claude_agent.client import ClaudeAgentClient
+from app.integrations.claude_agent.client import create_claude_agent_client
 from app.integrations.gmail.client import create_gmail_client
 from app.modules.email_processing.dev_page import dev_router
 
@@ -35,21 +35,18 @@ def _lifespan(
         http = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
         app.state.gmail_client = create_gmail_client(http, config)
 
-        # Starts no subprocess: each user conversation opens its own via connect().
-        token, api_key = config.claude_code_oauth_token, config.anthropic_api_key
-        app.state.claude_agent = ClaudeAgentClient(
-            oauth_token=token.get_secret_value() if token else None,
-            api_key=api_key.get_secret_value() if api_key else None,
-            data_dir=config.claude_agent_data_dir,
-            model=config.claude_agent_model,
-        )
+        app.state.claude_agent = create_claude_agent_client(config)
 
         log.info(
             "api.started",
             app_env=config.app_env,
             log_format=config.log_format,
-            claude_agent_configured=bool(token or api_key),
+            claude_agent_configured=bool(
+                config.claude_code_oauth_token or config.anthropic_api_key
+            ),
             triage_applies_to_gmail=config.email_triage_apply_keyword_actions,
+            triage_agent_enabled=config.email_triage_agent_enabled,
+            triage_agent_applies_to_gmail=config.email_triage_apply_agent_actions,
         )
 
         yield

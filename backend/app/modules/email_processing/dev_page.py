@@ -6,7 +6,7 @@ goes through `_e()` (html.escape) because email content is untrusted input.
 The run button always launches a DRY run.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from html import escape
 from typing import Annotated, TypeVar
 from urllib.parse import parse_qs, quote, urlencode
@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, quote, urlencode
 from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.integrations.claude_agent.exceptions import UnavailableCause
 from app.modules.email_processing.deps import KeywordRulesServiceDep, TriageServiceDep
 from app.modules.email_processing.models import KeywordRuleGroup
 from app.modules.email_processing.schemas import (
@@ -44,6 +45,7 @@ th { background: #f6f8fa; }
 form { display: flex; gap: .6rem; align-items: end; flex-wrap: wrap; margin: .6rem 0; }
 label { display: flex; flex-direction: column; font-size: .8rem; gap: .15rem; }
 .summary { background: #ddf4ff; border: 1px solid #54aeff; padding: .5rem .8rem; }
+.warning { background: #fff8c5; border: 1px solid #d4a72c; padding: .5rem .8rem; }
 .muted { color: #656d76; } .tag { font-family: ui-monospace, monospace; }
 .status-applied { color: #1a7f37; } .status-failed { color: #cf222e; }
 """
@@ -99,6 +101,12 @@ def _matches(result: TriageResultRead) -> str:
     )
 
 
+def _guardrail(result: TriageResultRead) -> str:
+    return _e(
+        ", ".join(f"{s.code} ({s.field} ×{s.count})" for s in result.guardrail_signals)
+    )
+
+
 def _signals(group: KeywordRuleGroup, strength: SignalStrength) -> str:
     return (
         _e(
@@ -125,15 +133,16 @@ def _results_table(results: Sequence[TriageResultRead]) -> str:
             f'<td><a href="{_e(link)}" target="_blank" rel="noopener noreferrer">'
             f"{_e(r.subject or '(no subject)')}</a></td>"
             f'<td class="status-{_e(r.status)}">{_e(r.status)}</td>'
+            f"<td>{_e(r.source)}</td>"
             f"<td>{_e(r.category)}</td>"
-            f"<td>{_matches(r)}</td>"
+            f"<td>{_matches(r) or _guardrail(r)}</td>"
             f"<td>{_changes(r)}</td>"
             f"<td>{'yes' if r.dry_run else 'no'}</td>"
             f'<td class="muted">{_e(r.error)}</td>'
             "</tr>"
         )
     return (
-        "<table><thead><tr><th>Date</th><th>From</th><th>Subject</th><th>Status</th>"
+        "<table><thead><tr><th>Date</th><th>From</th><th>Subject</th><th>Status</th><th>Source</th>"
         "<th>Group</th><th>Matched signals</th><th>Changes (planned or applied)</th>"
         "<th>Dry run</th><th>Error</th></tr></thead><tbody>"
         + "".join(rows)
@@ -168,6 +177,20 @@ def _summary_banner(summary: TriageRunSummary | None, batch_id: str | None) -> s
         f"{name}: {value}" for name, value in summary.model_dump().items()
     )
     return f'<p class="summary">Dry run {_e(batch_id)} — {_e(counts)}</p>'
+
+
+def _agent_banner(params: Mapping[str, str]) -> str:
+    """Claude failed during the run launched from this page."""
+    try:
+        cause = UnavailableCause(params.get("agent_cause", ""))
+        left = int(params.get("agent_left", ""))
+    except ValueError:
+        return ""
+    return (
+        f'<p class="warning">Claude was not available ({_e(cause)}): {left} emails '
+        "were left without triage, still in INBOX. The keyword rules were "
+        "evaluated as usual.</p>"
+    )
 
 
 @dev_router.get("/triage", response_class=HTMLResponse)
@@ -212,8 +235,9 @@ async def triage_page(
 <title>Triage (dev)</title><style>{_STYLE}</style></head>
 <body>
 <h1>Email triage — development</h1>
-<p class="muted">Keyword-only. Runs launched here are always dry runs: Gmail is only read.</p>
+<p class="muted">Keyword rules and, if enabled, the agent. Runs launched here are always dry runs: Gmail is only read.</p>
 {_summary_banner(summary, batch_id)}
+{_agent_banner(params)}
 <form method="post" action="/dev/triage/run">
   <label>Emails to process<input type="number" name="limit" min="1" max="{MAX_RUN_LIMIT}"
     value="{DEFAULT_RUN_LIMIT}"></label>
@@ -248,7 +272,12 @@ async def run_dev_triage(
     report = await triage.run(
         limit=_limit(form.get("limit")), query=query, dry_run=True
     )
-    params = {"batch_id": report.batch_id, **report.summary.model_dump()}
+    params: dict[str, object] = {"batch_id": report.batch_id, **report.summary.model_dump()}
+    if report.agent.unavailable:
+        params |= {
+            "agent_cause": report.agent.unavailable_cause,
+            "agent_left": report.agent.left_in_inbox,
+        }
     return RedirectResponse(
         f"/dev/triage?{urlencode(params)}", status_code=status.HTTP_303_SEE_OTHER
     )
